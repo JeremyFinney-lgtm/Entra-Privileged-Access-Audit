@@ -212,7 +212,7 @@ Cleanup reads the tenant, subscription, object IDs and successful changes from `
 - `-WhatIf` lists the plan without changing the tenant or the state file.
 - `-SubscriptionId` is not required: cleanup uses the subscription saved in the state file and signs in to it automatically. A supplied value must match the saved one.
 - Set `$Force = $true` in the configuration block to skip the `ShouldProcess` prompt. The demo-tenant confirmation still appears.
-- Set `$RemoveObsolete = $true` to delete the legacy `<Prefix> Entra Active` and `<Prefix> Entra Eligible` groups, with or without `-Cleanup`.
+- To delete only the legacy `<Prefix> Entra Active` and `<Prefix> Entra Eligible` groups, set `$RemoveObsolete = $true` and run the script without `-Cleanup`. Use `-WhatIf` to preview the deletions. This setting does not add those groups to state-based `-Cleanup`.
 
 Cleanup's reference preflight requests `Policy.Read.All` and `EntitlementManagement.Read.All`. Cleanup stops before making changes in any of these cases:
 
