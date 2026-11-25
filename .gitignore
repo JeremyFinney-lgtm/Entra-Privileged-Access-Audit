@@ -1,0 +1,41 @@
+# Operating systems
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Temporary files and logs
+*.log
+*.tmp
+*.temp
+
+# Certificates and keys
+*.cer
+*.crt
+*.pfx
+*.pem
+*.key
+
+# Local backups
+backups/
+
+# Audit output and test-tenant files (contain tenant data)
+PrivilegedAccessAudit_*.xlsx
+ca-offline-export.json
+audit-test.expected.json
+test-tenant.state.json*
+# Names used before the rename
+PIM_Role_Configuration_*.xlsx
+pim-report-test.expected.json
+populate.state.json*
+
+# Licensed reference material and working documents (keep local only)
+CIS_*.md
+CIS_*.xlsx
+*.docx
