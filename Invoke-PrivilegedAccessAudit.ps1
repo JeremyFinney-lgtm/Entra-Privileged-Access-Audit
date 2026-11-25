@@ -179,7 +179,7 @@ $GraphAppId = '00000003-0000-0000-c000-000000000000'
 $MicrosoftTenantIds = @('f8cdef31-a31e-4b4a-93e4-5f571e91255a', '72f988bf-86f1-41af-91ab-2d7cd011db47')
 # SP-CREDENTIAL-LONG-LIVED: a privileged service principal's credential is valid for longer than this.
 $CredentialMaxDays = 180
-# Framework test IDs for the Findings 'References' column (see the framework mapping in PLAN.md).
+# Framework test IDs for the Findings 'References' column (see FRAMEWORK-MAPPING.md).
 $FindingReferences = @{
     'ENTRA-GROUP-ACTIVE-NO-PIMGROUPS' = 'CIS 5.3.1; ZTA 21815, 21816; MT.1031; CISA MS.AAD.7.4'
     'ENTRA-USER-DIRECT-ACTIVE'        = 'CIS 5.3.1; ZTA 21815, 21816; MT.1031; CISA MS.AAD.7.4, 7.5'

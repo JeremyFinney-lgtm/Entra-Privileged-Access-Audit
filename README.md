@@ -16,7 +16,7 @@ A read-only PowerShell audit of privileged access in Microsoft Entra ID, Microso
 | Workload identities | Service principals with Entra roles, privileged Azure roles or high-risk Graph application permissions; secrets, long-lived credentials, credentials on Microsoft first-party apps, owners |
 | Conditional Access | One documented row per policy |
 
-The full list of check IDs, severities and framework references is in [PLAN.md](PLAN.md#finding-check-ids-r18).
+Every check ID, its severity and when it is raised are listed in [FINDINGS.md](FINDINGS.md). How the checks map to CIS, Zero Trust Assessment, Maester and CISA SCuBA, and what they do not cover, is in [FRAMEWORK-MAPPING.md](FRAMEWORK-MAPPING.md).
 
 ## Quick start
 
@@ -236,7 +236,9 @@ Invoke-ScriptAnalyzer -Path . -Settings .\PSScriptAnalyzerSettings.psd1
 | `Invoke-PrivilegedAccessAudit.ps1` | The audit. Collects tenant data and writes the workbook. |
 | `Initialize-AuditTestTenant.ps1` | Creates and removes test fixtures in a dedicated test tenant. **Changes the tenant.** |
 | `Test-AuditReport.ps1` | Checks a workbook against `audit-test.expected.json`. |
-| `PLAN.md` | Development plan, check IDs and framework mapping. |
+| `FINDINGS.md` | Reference for every check ID on the Findings sheet. |
+| `FRAMEWORK-MAPPING.md` | Coverage of CIS, Zero Trust Assessment, Maester and CISA SCuBA tests. |
+| `PLAN.md` | Development plan: remaining work and working rules. |
 | `Role-Assignable_Groups_and_PIM_for_Groups.md` | Reference: role-assignable groups compared with PIM for Groups, and implementation patterns. |
 | `CHANGELOG.md` | Version history. |
 | `PSScriptAnalyzerSettings.psd1` | Analyzer settings. |
