@@ -15,12 +15,27 @@ Desktop.ini
 *.tmp
 *.temp
 
+# Local environment files
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+
 # Certificates and keys
 *.cer
 *.crt
+*.jks
+*.keystore
+*.p8
+*.p12
 *.pfx
 *.pem
+*.pkcs12
+*.ppk
+*.snk
 *.key
+*.publishsettings
 
 # Local backups
 backups/

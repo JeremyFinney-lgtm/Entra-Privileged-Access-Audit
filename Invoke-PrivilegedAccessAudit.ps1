@@ -48,8 +48,7 @@ Directory (tenant) ID, for app sign-in.
 Thumbprint of the app's certificate (with private key) in Cert:\CurrentUser\My or Cert:\LocalMachine\My.
 
 .PARAMETER InstallMissingModules
-Install missing modules (Microsoft.Graph 2.40.0, Az.Accounts, Az.Resources, ImportExcel) for the current user from the PowerShell
-Gallery. Without it, the script stops and prints the install commands.
+Retained for compatibility. Missing modules are installed automatically for the current user.
 
 .EXAMPLE
 pwsh -NoProfile -File .\Invoke-PrivilegedAccessAudit.ps1
@@ -79,7 +78,7 @@ https://github.com/nicolonsky/ConditionalAccessDocumentation (Conditional Access
 .LINK
 https://github.com/JeremyFinney-lgtm/Entra-Privileged-Access-Audit
 #>
-#requires -Version 7.0
+#requires -Version 7.6
 [CmdletBinding()]
 param(
     [string]$NamingPrefix,
@@ -247,11 +246,9 @@ $GraphModules = @(
     'Microsoft.Graph.DirectoryObjects', 'Microsoft.Graph.Beta.Identity.SignIns'
 )
 $AzureModules = @('Az.Accounts', 'Az.Resources')
-$GraphModuleVersion = '2.40.0'
+$GraphModuleVersion = '2.41.2'
 $RequiredModules = @('ImportExcel') + $AzureModules
-# Load order matters: every Microsoft.Graph.* submodule must resolve to ONE version, and Graph must be imported BEFORE ImportExcel/Az,
-# otherwise a different Microsoft.Identity.Client / Microsoft.IdentityModel.Abstractions is already in the AppDomain and Graph fails with
-# "Could not load file or assembly 'Microsoft.Graph.Authentication' ... Assembly with same name is already loaded".
+# Every Microsoft.Graph.* submodule must resolve to ONE version. Graph 2.41.0+ isolates its sign-in dependencies from ImportExcel/Az.
 # Cmdlet gotchas: Get-Module has no -RequiredVersion, and Install-Module/Import-Module accept -RequiredVersion only with a SINGLE name.
 $LoadedGraphModules = @(Get-Module -Name 'Microsoft.Graph.*' | Where-Object {
         $_.Version -ne [version]$GraphModuleVersion
@@ -263,7 +260,7 @@ if ($LoadedGraphModules.Count -or ($LoadedGraphAsm -and $LoadedGraphAsm.GetName(
     $found = @(@($LoadedGraphModules | ForEach-Object { "$($_.Name) v$($_.Version)" }) + @(if ($LoadedGraphAsm) {
                 "assembly Microsoft.Graph.Authentication v$($LoadedGraphAsm.GetName().Version)"
             }) | Where-Object { $_ })
-    throw "Microsoft.Graph is already loaded at a version other than v${GraphModuleVersion} ($($found -join '; ')). .NET cannot unload assemblies: close this PowerShell window, open a new PowerShell 7 session, and rerun this script."
+    throw "Microsoft.Graph is already loaded at a version other than v${GraphModuleVersion} ($($found -join '; ')). .NET cannot unload assemblies: close this PowerShell window, open a new PowerShell 7.6 session, and rerun this script."
 }
 # Another module's sign-in libraries in this process make Connect-MgGraph fail ('Entry point was not found' = foreign native msalruntime resolved by name); neither can be unloaded.
 $GraphModuleBase = [string](Get-Module -ListAvailable -Name 'Microsoft.Graph.Authentication' | Where-Object {
@@ -284,19 +281,13 @@ $ForeignIdentityLibs = @(@(if ($NativeMsal.Count -and -not @($NativeMsal | Where
             }
         }))
 if ($ForeignIdentityLibs.Count) {
-    throw "Another module has already loaded Microsoft sign-in libraries into this PowerShell session:`n  - $($ForeignIdentityLibs -join "`n  - ")`nConnect-MgGraph would fail (typically 'Entry point was not found'), and .NET cannot unload them. Open a new PowerShell 7 session, or run: pwsh -NoProfile -File '.\Invoke-PrivilegedAccessAudit.ps1' ..."
+    throw "Another module has already loaded conflicting Microsoft sign-in libraries into this PowerShell session:`n  - $($ForeignIdentityLibs -join "`n  - ")`nConnect-MgGraph may fail, and .NET cannot unload them. Open a new PowerShell 7.6 session, or run: pwsh -NoProfile -File '.\Invoke-PrivilegedAccessAudit.ps1' ..."
 }
 $MissingModules = @($RequiredModules | Where-Object { -not (Get-Module -ListAvailable -Name $_) })
 $MissingGraphModules = @($GraphModules | Where-Object {
         $m = $_
         -not (@(Get-Module -ListAvailable -Name $m) | Where-Object { $_.Version -eq [version]$GraphModuleVersion })
     })
-if (($MissingGraphModules.Count -or $MissingModules.Count) -and -not $InstallMissingModules) {
-    $installCommands = @(@($MissingGraphModules | ForEach-Object {
-                "Install-Module -Name $_ -RequiredVersion $GraphModuleVersion -Scope CurrentUser"
-            }) + @(if ($MissingModules.Count) { "Install-Module -Name $($MissingModules -join ', ') -Scope CurrentUser" }))
-    throw "Required PowerShell modules are missing. Rerun with -InstallMissingModules to install them for the current user, or install them yourself:`n  $($installCommands -join "`n  ")"
-}
 if ($MissingGraphModules.Count) {
     Write-Host "Aligning Graph modules to v${GraphModuleVersion}: $($MissingGraphModules -join ', ')" -ForegroundColor Yellow
     foreach ($m in $MissingGraphModules) {
@@ -311,7 +302,7 @@ if ($StaleGraphVersions.Count) {
 }
 foreach ($m in $GraphModules) {
     Import-Module -Name $m -RequiredVersion $GraphModuleVersion -ErrorAction Stop
-}  # ordered loop: Authentication is element 0 and MUST bind first
+}  # Authentication is element 0 and must load before the other Graph submodules.
 if ($MissingModules.Count) {
     Write-Host "Installing missing module(s): $($MissingModules -join ', ')" -ForegroundColor Yellow
     Install-Module -Name $MissingModules -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
@@ -388,7 +379,7 @@ function Coalesce {
     }
     $null
 }
-# --- Graph connection + scope validation (prompts Connect-MgGraph if no context) ---
+# --- Graph connection + scope validation (prompts Connect-MgGraph if context is missing or insufficient) ---
 function Assert-GraphReady {
     param([Parameter(Mandatory)][string[]]$RequiredScopes)
     $getContext = {
@@ -399,12 +390,23 @@ function Assert-GraphReady {
     $currentScopes = @(if (-not $UseAppAuth -and $ctx -and -not [string]::IsNullOrWhiteSpace([string]$ctx.Account)) {
             $ctx.Scopes | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }
         })
-    if ($currentScopes.Count -eq 0) {
+    $missingScopes = @($RequiredScopes | Where-Object {
+            $currentScopes -notcontains $_ -and $currentScopes -notcontains $BroaderGraphScopes[$_]
+        })
+    if ($currentScopes.Count -eq 0 -or $missingScopes.Count) {
         Write-Host 'Connecting to Graph...' -ForegroundColor Yellow
         if ($UseAppAuth) {
             Connect-MgGraph -ClientId $ClientId -TenantId $TenantId -CertificateThumbprint $CertificateThumbprint -ContextScope Process -ErrorAction Stop
         } else {
-            Connect-MgGraph -Scopes $RequiredScopes -ContextScope Process -ErrorAction Stop
+            $connectParameters = @{
+                Scopes       = $RequiredScopes
+                ContextScope = 'Process'
+                ErrorAction  = 'Stop'
+            }
+            if ($ctx -and -not [string]::IsNullOrWhiteSpace([string]$ctx.TenantId)) {
+                $connectParameters.TenantId = $ctx.TenantId
+            }
+            Connect-MgGraph @connectParameters
         }
         $ctx = & $getContext
         $currentScopes = @(if ($ctx) {

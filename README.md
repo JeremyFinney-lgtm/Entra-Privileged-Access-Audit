@@ -23,20 +23,18 @@ Every check ID, its severity and when it is raised are listed in [FINDINGS.md](F
 From this folder, in PowerShell 7:
 
 ```powershell
-pwsh -NoProfile -File .\Invoke-PrivilegedAccessAudit.ps1 -InstallMissingModules
+pwsh -NoProfile -File .\Invoke-PrivilegedAccessAudit.ps1
 ```
 
 The script signs in interactively to Microsoft Graph and Azure. It writes `PrivilegedAccessAudit_<tenant>_<yyyyMMdd-HHmm>_v<version>.xlsx` (UTC timestamp) to the current folder. Open the **Findings** sheet first.
 
-`-InstallMissingModules` is needed only on the first run, or when a module is missing.
-
 ## Requirements
 
-- PowerShell 7.0 or later.
-- Modules: Microsoft Graph PowerShell **2.40.0** (pinned), `Az.Accounts`, `Az.Resources` and `ImportExcel`. The script does not install anything unless you pass `-InstallMissingModules`. Without that switch, it stops and prints the install commands. Installs use `-Scope CurrentUser -AllowClobber`.
-  - The Graph modules share .NET assemblies in one PowerShell process, so all `Microsoft.Graph.*` modules must be the same version. The script imports them before Az and ImportExcel.
-- Run the script in a fresh process: `pwsh -NoProfile -File ...`. If another module, such as Az or ExchangeOnlineManagement, has already signed in within the session, its sign-in libraries clash with Microsoft Graph's. The script detects this and stops with instructions.
-- An account with access to the target tenant and the required Microsoft Graph permissions, or an app registration with a certificate (see [Sign in as an app registration](#sign-in-as-an-app-registration-with-a-certificate)). The script requests Graph scopes when it needs them; tenant admin consent may be required.
+- PowerShell 7.6 or later.
+- Modules: Microsoft Graph PowerShell **2.41.2** (pinned), `Az.Accounts`, `Az.Resources` and `ImportExcel`. Missing modules are installed automatically from registered PowerShell repositories with `-Scope CurrentUser -AllowClobber`. Installation requires repository access and PowerShellGet.
+  - All `Microsoft.Graph.*` modules must use the same version. Graph 2.41.0+ isolates its sign-in dependencies from Az and ImportExcel.
+- Run the script in a fresh process: `pwsh -NoProfile -File ...`. If another module has already loaded conflicting Microsoft sign-in libraries into the session, the script detects this and stops with instructions.
+- An account with access to the target tenant and the required Microsoft Graph permissions, or an app registration with a certificate (see [Sign in as an app registration](#sign-in-as-an-app-registration-with-a-certificate)). The script requests Graph scopes when it needs them, including reconnecting an existing user session if required scopes are missing. Reconnection stays in the existing tenant; tenant admin consent may be required.
 - Reports Reader, Security Reader or Global Reader to read registered authentication methods. Without one of these roles, those columns show `Unknown (403)`.
 - Azure Reader on the scopes to sweep, for the Azure sheets.
 
@@ -58,7 +56,7 @@ pwsh -NoProfile -File .\Invoke-PrivilegedAccessAudit.ps1 `
 | `-BreakGlassUpn` | Emergency-access accounts (see below). |
 | `-OutputPath` | Workbook path. `ca-offline-export.json` is written to the same folder. |
 | `-ClientId`, `-TenantId`, `-CertificateThumbprint` | Sign in as an app registration (see below). |
-| `-InstallMissingModules` | Install missing modules for the current user. |
+| `-InstallMissingModules` | Retained for compatibility; missing modules are installed automatically. |
 
 Run `Get-Help .\Invoke-PrivilegedAccessAudit.ps1 -Full` for the full help.
 
@@ -122,6 +120,8 @@ The test tooling proves that the audit detects what it should. Three steps make 
 2. `Invoke-PrivilegedAccessAudit.ps1` runs against the test tenant.
 3. `Test-AuditReport.ps1` checks the workbook against the expected results.
 
+To test module installation handling without installing modules or connecting to a tenant, run `pwsh -NoProfile -File .\tests\ModuleInstallation.Tests.ps1`.
+
 ### Populate a test tenant
 
 ```powershell
@@ -129,6 +129,8 @@ pwsh -NoProfile -File .\Initialize-AuditTestTenant.ps1 -ExcludeUpn '<admin-upn>'
 ```
 
 The script creates or updates users and groups, assigns Entra roles, changes PIM policy settings, and writes expected validation results. Supplying `-SubscriptionId` also enables Azure role assignments and creates an Azure resource group. Review the parameters and the configuration variables near the top of the script before you run it.
+
+Missing Graph modules, and Azure modules when a subscription is used, are installed automatically for the current user. A cleanup preview with `-WhatIf` does not install modules; if any are missing, the script prints installation commands and stops.
 
 The script needs more extensive write permissions, including permissions to manage users, groups, role assignments and PIM policies. The signed-in account must have Privileged Role Administrator active for Entra role assignment requests. Azure Owner or User Access Administrator is needed only for the Azure test cases. Some test cases need PIM licensing (Entra ID P2).
 

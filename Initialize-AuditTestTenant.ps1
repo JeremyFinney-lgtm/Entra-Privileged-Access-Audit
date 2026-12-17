@@ -21,10 +21,10 @@ UPN of the admin account excluded from every CIS Conditional Access policy (CIS 
 Revert the recorded test changes from test-tenant.state.json after confirmation. The saved subscription ID is used when present; no SubscriptionId parameter is required. Set the RemoveObsolete configuration variable to remove legacy groups without full cleanup, or Force to skip the cleanup confirmation; neither bypasses the demo-tenant confirmation or safety checks.
 
 .PARAMETER WhatIf
-Preview cleanup without making changes. Valid with -Cleanup or when the RemoveObsolete configuration variable is true.
+Preview cleanup without making changes. Valid with -Cleanup or when the RemoveObsolete configuration variable is true. Install required modules before using this option.
 
 .PARAMETER InstallMissingModules
-Install missing modules (Microsoft.Graph 2.40.0, and Az.Accounts and Az.Resources when SubscriptionId is used) for the current user from the PowerShell Gallery. Without it, the script stops and prints the install commands.
+Retained for compatibility. Missing modules are installed automatically for the current user, except during -WhatIf.
 
 .EXAMPLE
 pwsh -NoProfile -File .\Initialize-AuditTestTenant.ps1 -ExcludeUpn 'admin@contoso.onmicrosoft.com' -SubscriptionId '<test-subscription-id>'
@@ -45,7 +45,7 @@ Previews the rollback recorded in test-tenant.state.json.
 See CHANGELOG.md for version history.
 #>
 
-#requires -Version 7.0
+#requires -Version 7.6
 
 [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
 param(
@@ -277,13 +277,13 @@ $ObsoleteGroupNames = @("$Prefix Entra Active", "$Prefix Entra Eligible")
 Write-Host "Running $ScriptName version $ScriptVersion" -ForegroundColor Cyan
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-# -- Module load order guard -- Every Microsoft.Graph.* submodule must resolve to ONE version and Graph must be imported BEFORE Az, otherwise Graph throws "Assembly with same name is already loaded" (Microsoft.Identity.Client / Microsoft.IdentityModel.Abstractions clash). Note: -RequiredVersion accepts only a SINGLE module name, so install/import are looped one module at a time.
+# -- Module version guard -- Every Microsoft.Graph.* submodule must resolve to ONE version. Graph 2.41.0+ isolates its sign-in dependencies from Az; -RequiredVersion accepts only a SINGLE module name, so install/import are looped one module at a time.
 $GraphModules = @(
     'Microsoft.Graph.Authentication', 'Microsoft.Graph.Groups', 'Microsoft.Graph.Users',
     'Microsoft.Graph.Identity.DirectoryManagement', 'Microsoft.Graph.Identity.Governance'
 )
 $AzureModules = if ($RunAzure) { @('Az.Accounts', 'Az.Resources') } else { @() }
-$GraphModuleVersion = '2.40.0'
+$GraphModuleVersion = '2.41.2'
 $LoadedGraphModules = @(Get-Module -Name 'Microsoft.Graph.*' | Where-Object {
         $_.Version -ne [version]$GraphModuleVersion
     })
@@ -294,7 +294,7 @@ if ($LoadedGraphModules.Count -or ($LoadedGraphAsm -and $LoadedGraphAsm.GetName(
     $found = @(@($LoadedGraphModules | ForEach-Object { "$($_.Name) v$($_.Version)" }) + @(if ($LoadedGraphAsm) {
                 "assembly Microsoft.Graph.Authentication v$($LoadedGraphAsm.GetName().Version)"
             }) | Where-Object { $_ })
-    throw "Microsoft.Graph is already loaded at a version other than v${GraphModuleVersion} ($($found -join '; ')). .NET cannot unload assemblies: close this PowerShell window, open a new PowerShell 7 session, and rerun this script."
+    throw "Microsoft.Graph is already loaded at a version other than v${GraphModuleVersion} ($($found -join '; ')). .NET cannot unload assemblies: close this PowerShell window, open a new PowerShell 7.6 session, and rerun this script."
 }
 # Another module's sign-in libraries in this process make Connect-MgGraph fail ('Entry point was not found' = foreign native msalruntime resolved by name); neither can be unloaded.
 $GraphModuleBase = [string](Get-Module -ListAvailable -Name 'Microsoft.Graph.Authentication' | Where-Object {
@@ -315,18 +315,18 @@ $ForeignIdentityLibs = @(@(if ($NativeMsal.Count -and -not @($NativeMsal | Where
             }
         }))
 if ($ForeignIdentityLibs.Count) {
-    throw "Another module has already loaded Microsoft sign-in libraries into this PowerShell session:`n  - $($ForeignIdentityLibs -join "`n  - ")`nConnect-MgGraph would fail (typically 'Entry point was not found'), and .NET cannot unload them. Open a new PowerShell 7 session, or run: pwsh -NoProfile -File '.\Initialize-AuditTestTenant.ps1' ..."
+    throw "Another module has already loaded conflicting Microsoft sign-in libraries into this PowerShell session:`n  - $($ForeignIdentityLibs -join "`n  - ")`nConnect-MgGraph may fail, and .NET cannot unload them. Open a new PowerShell 7.6 session, or run: pwsh -NoProfile -File '.\Initialize-AuditTestTenant.ps1' ..."
 }
 $MissingModules = @($AzureModules | Where-Object { !(Get-Module -ListAvailable -Name $_) })
 $MissingGraphModules = @($GraphModules | Where-Object {
         $m = $_
         !(@(Get-Module -ListAvailable -Name $m) | Where-Object { $_.Version -eq [version]$GraphModuleVersion })
     })  # Get-Module has NO -RequiredVersion; filter on .Version
-if (($MissingGraphModules.Count -or $MissingModules.Count) -and -not $InstallMissingModules) {
+if (($MissingGraphModules.Count -or $MissingModules.Count) -and $WhatIfPreference) {
     $installCommands = @(@($MissingGraphModules | ForEach-Object {
                 "Install-Module -Name $_ -RequiredVersion $GraphModuleVersion -Scope CurrentUser"
             }) + @(if ($MissingModules.Count) { "Install-Module -Name $($MissingModules -join ', ') -Scope CurrentUser" }))
-    throw "Required PowerShell modules are missing. Rerun with -InstallMissingModules to install them for the current user, or install them yourself:`n  $($installCommands -join "`n  ")"
+    throw "Required PowerShell modules are missing. -WhatIf cannot install them; install them before running the preview:`n  $($installCommands -join "`n  ")"
 }
 if ($MissingGraphModules.Count) {
     Write-Host "Aligning Graph modules to v${GraphModuleVersion}: $($MissingGraphModules -join ', ')" -ForegroundColor Yellow
@@ -343,9 +343,12 @@ if ($StaleGraphVersions.Count) {
 foreach ($m in $GraphModules) {
     Import-Module -Name $m -RequiredVersion $GraphModuleVersion -ErrorAction Stop
 }  # ordered loop: Authentication is element 0 and MUST bind first
-if ($MissingModules.Count) { Install-Module -Name $MissingModules -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop }
+if ($MissingModules.Count) {
+    Write-Host "Installing missing module(s): $($MissingModules -join ', ')" -ForegroundColor Yellow
+    Install-Module -Name $MissingModules -Scope CurrentUser -Force -AllowClobber -ErrorAction Stop
+}
 # -- Graph sign-in -- Reuses a sufficient process context or signs in interactively.
-# Generated Microsoft.Graph cmdlets fail intermittently on PowerShell 7.6 / .NET 10 ('waitHandles[1]', 'ProcessCustomAttributesAtRuntime'); Invoke-MgGraphRequest does not.
+# Use Invoke-MgGraphRequest instead of generated cmdlets; the Graph 2.40 cmdlets failed intermittently on PowerShell 7.6 / .NET 10.
 function Invoke-Graph {
     param(
         [string]$Method = 'GET',

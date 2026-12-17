@@ -57,10 +57,11 @@ Status key: **Planned** (agreed, not started); **Decision pending** (needs the m
 
 ## Constraints learned
 
-- Run each script in a new `pwsh -NoProfile` process. Az.Accounts, ExchangeOnlineManagement and similar modules load their own `msalruntime.dll`, and `Connect-MgGraph` then fails with `Entry point was not found`. The report and test-tenant scripts refuse to start in that state (for example, in the VS Code PowerShell Extension terminal).
+- Run each script in a new `pwsh -NoProfile` process. Graph 2.41.0+ isolates its sign-in dependencies from Az and ImportExcel, but the scripts still refuse sessions with preloaded conflicting sign-in libraries (for example, from ExchangeOnlineManagement).
 - One invalid scope breaks sign-in for the whole script, and the sign-in window may report it as "User canceled" (`AADSTS70011`). `AuditLog.ReadWrite.All` does not exist.
 - PIM `enabledRules` values are `MultiFactorAuthentication`, `Justification` and `Ticketing`. There is no `Expiration_EndUser_Eligibility` rule.
-- The generated Microsoft.Graph 2.40 cmdlets fail intermittently on PowerShell 7.6 / .NET 10, so the test-tenant script uses only `Invoke-MgGraphRequest`. REST error text is in `ErrorDetails.Message`.
+- Both Graph scripts pin all Microsoft.Graph modules to 2.41.2 and require PowerShell 7.6. Graph 2.41.0+ isolates its sign-in dependencies from other modules.
+- The test-tenant script uses only `Invoke-MgGraphRequest`, not generated Graph cmdlets. The generated Microsoft.Graph 2.40 cmdlets failed intermittently on PowerShell 7.6 / .NET 10. REST error text is in `ErrorDetails.Message`.
 - Groups used by CA policies are role-assignable on purpose, so they are not flagged as unused.
 - Role-assignable groups cannot contain groups, so the nested-group test uses a parent group that is not role-assignable.
 - The test-tenant script changes the tenant-wide PIM policy of `-Tier0TestRole` (default `Intune Administrator`, a real role). Cleanup never resets it, because resetting to defaults would weaken a real role.
