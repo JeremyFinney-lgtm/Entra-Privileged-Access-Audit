@@ -14,7 +14,7 @@ role-assigned group; (3) eligible PIM-for-Groups membership of a role-assigned g
 Sheets: Findings; Summary; PIM Role Configurations; active and inactive admins (Entra role or privileged Azure role, split by recent
 sign-in); Tier 0 role reduction; Entra groups; Azure groups; Azure Role Policies; Workload Identities; No MFA; Conditional Access.
 
-The script also writes ca-offline-export.json (Conditional Access policies and the objects they reference) beside the workbook.
+With -ExportConditionalAccess the script also writes ca-offline-export.json beside the workbook.
 Treat the workbook and the JSON file as sensitive tenant data.
 
 Run in a fresh PowerShell 7 process (pwsh -NoProfile -File ...). See README.md for the required Graph permissions.
@@ -31,7 +31,12 @@ enabled subscription in the tenant.
 
 .PARAMETER OutputPath
 Optional workbook path. Default: .\PrivilegedAccessAudit_<tenant>_<yyyyMMdd-HHmm UTC>_v<version>.xlsx.
-ca-offline-export.json is written to the same folder.
+
+.PARAMETER ExportConditionalAccess
+Also write ca-offline-export.json in the workbook folder, including the complete service principal inventory.
+
+.PARAMETER PerformanceDiagnostics
+Report phase timings, request statistics, retries, memory and slow groups on the console and a Performance worksheet.
 
 .PARAMETER BreakGlassUpn
 Optional emergency-access UPNs (array or comma-separated). Checked for existence, enabled state, CA exclusion and CIS 1.1.2; exempt
@@ -89,9 +94,11 @@ param(
     [string]$ClientId = '',
     [string]$TenantId = '',
     [string]$CertificateThumbprint = '',
-    [switch]$InstallMissingModules
+    [switch]$InstallMissingModules,
+    [switch]$ExportConditionalAccess,
+    [switch]$PerformanceDiagnostics
 )
-$ScriptName, $ScriptVersion = 'Invoke-PrivilegedAccessAudit.ps1', '16.60'
+$ScriptName, $ScriptVersion = 'Invoke-PrivilegedAccessAudit.ps1', '16.62'
 Write-Host "Running $ScriptName version $ScriptVersion" -ForegroundColor Cyan
 $UseAppAuth = [bool]($ClientId -or $TenantId -or $CertificateThumbprint)
 if ($UseAppAuth) {
@@ -127,12 +134,68 @@ $BroaderGraphScopes = @{
 }
 $VersionSlug = ($ScriptVersion -replace '\.', '_')
 $RunStartUtc = (Get-Date).ToUniversalTime()
+$runClock = [Diagnostics.Stopwatch]::StartNew()
+$script:performanceRows = [Collections.Generic.List[object]]::new()
+$script:collectionFailures = [Collections.Generic.List[string]]::new()
+$script:phase = $null
+function Start-AuditPhase {
+    param([string]$Name)
+    if (-not $PerformanceDiagnostics) { return }
+    $now = $runClock.ElapsedMilliseconds
+    $p = $script:phase
+    if ($p) {
+        $times = $p.Times
+        $times.Sort()
+        $process = [Diagnostics.Process]::GetCurrentProcess()
+        $row = [pscustomobject]@{
+            Phase = $p.Name
+            'Start UTC' = $RunStartUtc.AddMilliseconds($p.Start).ToString('HH:mm:ss')
+            'End UTC' = $RunStartUtc.AddMilliseconds($now).ToString('HH:mm:ss')
+            Seconds = [math]::Round(($now - $p.Start) / 1000, 2)
+            'Graph calls' = $p.Graph
+            'ARM calls' = $p.ARM
+            'Batch items' = $p.Items
+            Pages = $p.Pages
+            Objects = $p.Objects
+            'Cache hits' = $p.Hits
+            'Cache misses' = $p.Misses
+            Throttles = $p.Throttles
+            Retries = $p.Retries
+            'Retry seconds' = $p.Wait
+            'Average ms' = $(if ($times.Count) { [math]::Round($p.Total / $times.Count, 1) })
+            'P95 ms' = $(if ($times.Count) { $times[[math]::Ceiling($times.Count * 0.95) - 1] })
+            'Slowest operation' = $p.Slowest
+            'Max ms' = $p.Max
+            'Slowest local group' = $p.Group
+            'Local group ms' = $p.GroupMs
+            'Largest group' = $p.Largest
+            'Transitive objects' = $p.Size
+            'Working MiB' = [math]::Round($process.WorkingSet64 / 1MB)
+            'Peak MiB' = [math]::Round($process.PeakWorkingSet64 / 1MB)
+        }
+        $script:performanceRows.Add($row)
+        Write-Host "  $($p.Name): $($row.Seconds)s; Graph $($p.Graph), ARM $($p.ARM), batch items $($p.Items), retries $($p.Retries), waiting $($p.Wait)s. Slowest: $($p.Slowest) ($($p.Max) ms)." -ForegroundColor DarkGray
+    }
+    $script:phase = if ($Name) {
+        @{
+            Name = $Name; Start = $now; Graph = 0; ARM = 0; Items = 0; Pages = 0; Objects = 0
+            Hits = 0; Misses = 0; Throttles = 0; Retries = 0; Wait = 0; Total = 0; Slowest = ''; Max = 0
+            Times = [Collections.Generic.List[long]]::new(); Group = ''; GroupMs = 0; Largest = ''; Size = 0
+        }
+    }
+}
+function Write-CollectionFailure {
+    param([string]$Message)
+    $script:collectionFailures.Add($Message)
+    Write-Warning $Message
+}
+Start-AuditPhase 'Startup'
 # --- Tunable configuration (one value per line) ---
 $MaxRetry = 5
 $BatchSize = 20
+$script:credentialRequests = [Collections.Generic.Queue[long]]::new()
 $InactiveDaysThreshold = 90
 $InitialRetrySeconds = 5
-$InterGroupRequestDelayMs = 100
 # Permanent Graph failures - retrying these only wastes MaxRetry rounds of backoff. ResourceTypeNotSupported is what a dynamic-membership group returns from the PIM-for-Groups endpoints; Request_ResourceNotFound is a deleted object.
 $NonRetryableErrorPattern = 'ResourceTypeNotSupported|not supported for onboarding|Request_UnsupportedQuery|Authorization_RequestDenied|Request_ResourceNotFound'
 # Azure roles treated as privilege-granting when reporting groups that assign Azure privilege (exact name match, case-insensitive).
@@ -242,9 +305,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $GraphModules = @(
     'Microsoft.Graph.Authentication', 'Microsoft.Graph.Identity.Governance', 'Microsoft.Graph.Identity.SignIns',
-    'Microsoft.Graph.Groups', 'Microsoft.Graph.Users', 'Microsoft.Graph.Identity.DirectoryManagement', 'Microsoft.Graph.Applications',
-    'Microsoft.Graph.DirectoryObjects', 'Microsoft.Graph.Beta.Identity.SignIns'
+    'Microsoft.Graph.Groups', 'Microsoft.Graph.Users', 'Microsoft.Graph.Identity.DirectoryManagement'
 )
+if ($ExportConditionalAccess) {
+    $GraphModules += 'Microsoft.Graph.Applications', 'Microsoft.Graph.DirectoryObjects', 'Microsoft.Graph.Beta.Identity.SignIns'
+}
 $AzureModules = @('Az.Accounts', 'Az.Resources')
 $GraphModuleVersion = '2.41.2'
 $RequiredModules = @('ImportExcel') + $AzureModules
@@ -311,22 +376,23 @@ Import-Module -Name 'ImportExcel' -ErrorAction Stop  # after Graph, never before
 $RequiredCommands = @{
     'Microsoft.Graph.Authentication'               = @('Connect-MgGraph', 'Get-MgContext', 'Invoke-MgGraphRequest')
     'Microsoft.Graph.Identity.Governance'          = @(
-        'Get-MgEntitlementManagementAccessPackage', 'Get-MgEntitlementManagementAssignment',
-        'Get-MgIdentityGovernancePrivilegedAccessGroupEligibilitySchedule',
+        'Get-MgEntitlementManagementAssignment',
         'Get-MgRoleManagementDirectoryRoleAssignmentSchedule', 'Get-MgRoleManagementDirectoryRoleDefinition',
         'Get-MgRoleManagementDirectoryRoleEligibilitySchedule'
     )
     'Microsoft.Graph.Identity.SignIns'             = @('Get-MgPolicyRoleManagementPolicyAssignment')
-    'Microsoft.Graph.Groups'                       = @('Get-MgGroup', 'Get-MgGroupTransitiveMember')
+    'Microsoft.Graph.Groups'                       = @('Get-MgGroup')
     'Microsoft.Graph.Users'                        = @('Get-MgUser')
     'Microsoft.Graph.Identity.DirectoryManagement' = @('Get-MgOrganization', 'Get-MgSubscribedSku')
-    'Microsoft.Graph.Applications'                 = @('Get-MgServicePrincipal')
-    'Microsoft.Graph.DirectoryObjects'             = @('Get-MgDirectoryObject')
-    'Microsoft.Graph.Beta.Identity.SignIns'        = @(
+    'ImportExcel'                                  = @('Export-Excel', 'Set-ExcelRange')
+}
+if ($ExportConditionalAccess) {
+    $RequiredCommands['Microsoft.Graph.Applications'] = @('Get-MgServicePrincipal')
+    $RequiredCommands['Microsoft.Graph.DirectoryObjects'] = @('Get-MgDirectoryObject')
+    $RequiredCommands['Microsoft.Graph.Beta.Identity.SignIns'] = @(
         'Get-MgBetaIdentityConditionalAccessPolicy', 'Get-MgBetaIdentityConditionalAccessNamedLocation',
         'Get-MgBetaPolicyAuthenticationStrengthPolicy'
     )
-    'ImportExcel'                                  = @('Close-ExcelPackage', 'Export-Excel', 'Set-ExcelRange')
 }
 $MissingCommands = @($RequiredCommands.GetEnumerator() | ForEach-Object {
         $module = $_.Key
@@ -345,12 +411,13 @@ function Get-PropertyValue {
     )
     if ($null -eq $Object) { return $null }
     if ($Object -is [System.Collections.IDictionary]) {
+        if ($null -ne $Object[$PropertyName]) { return $Object[$PropertyName] }
         foreach ($k in $Object.Keys) {
             if ([string]$k -ieq $PropertyName) { return $Object[$k] }
         }
         return $null
     }
-    ($Object.PSObject.Properties | Where-Object { $_.Name -ieq $PropertyName } | Select-Object -First 1)?.Value
+    $Object.PSObject.Properties[$PropertyName]?.Value
 }
 function Get-NestedProp {
     param(
@@ -423,9 +490,14 @@ function Assert-GraphReady {
         throw "Missing Graph scope(s): $(($missingScopes | Sort-Object) -join ', '). Reconnect with: Connect-MgGraph -Scopes $(($RequiredScopes | Sort-Object) -join ',') -ContextScope Process"
     }
     try {
-        $org = Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/organization?$select=displayName' -ErrorAction Stop
-        $tenantName = [string](Get-PropertyValue (@((Get-PropertyValue $org 'value')) | Select-Object -First 1) 'displayName')
+        $script:organization = if ($ExportConditionalAccess) {
+            Get-MgOrganization -Top 1 -ErrorAction Stop
+        } else {
+            Get-MgOrganization -Top 1 -Property 'displayName' -ErrorAction Stop
+        }
+        $tenantName = [string](Get-PropertyValue $script:organization 'DisplayName')
         if (-not $tenantName) { $tenantName = [string]$ctx.TenantId }
+        $script:ReportTenantName = $tenantName
         Write-Host "Connected as: $(if ($UseAppAuth) { "app $($ctx.AppName) ($ClientId)" } else { $ctx.Account }) | Tenant: $tenantName" -ForegroundColor Green
         $null = Get-MgUser -Top 1 -Property 'Id', 'UserPrincipalName', 'SignInActivity' -ErrorAction Stop
     } catch {
@@ -445,10 +517,6 @@ $ReportTenantId = [string](Get-MgContext).TenantId
 $ReportAccount = if ($UseAppAuth) {
     "app $((Get-MgContext).AppName) ($ClientId), certificate $CertificateThumbprint"
 } else { [string](Get-MgContext).Account }
-$ReportTenantName = try {
-    [string](Get-PropertyValue (@(Get-PropertyValue (Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/organization?$select=displayName' -ErrorAction Stop) 'value') | Select-Object -First 1) 'displayName')
-} catch { '' }
-if (-not $ReportTenantName) { $ReportTenantName = $ReportTenantId }
 if (-not $OutputPath) {
     $OutputPath = ".\PrivilegedAccessAudit_$($ReportTenantName -replace '[^A-Za-z0-9.-]', '_')_$($RunStartUtc.ToString('yyyyMMdd-HHmm'))_v$VersionSlug.xlsx"
 }
@@ -463,69 +531,112 @@ if ($MissingAzureCommands.Count) {
 Write-Host '--- Starting PIM Audit ---' -ForegroundColor Cyan
 # --- Retry/backoff + Graph paging + batch request helpers ---
 # Permanent failures (see $NonRetryableErrorPattern) rethrow on the FIRST attempt: a dynamic group hitting the PIM endpoints returns ResourceTypeNotSupported forever, and five rounds of backoff per group is pure wasted wall-clock.
+function Get-RetryDelay {
+    param($Headers, [int]$Attempt, [string]$Message, [int]$InitialDelay = $InitialRetrySeconds)
+    $header = if ($Headers -is [System.Net.Http.Headers.HttpResponseHeaders]) {
+        [string]$Headers.RetryAfter
+    } elseif ($Headers) { [string](Get-PropertyValue $Headers 'Retry-After') }
+    if ($header -match '^\d+$') { return [int]$header }
+    $until = [datetimeoffset]::MinValue
+    if ($header -and [datetimeoffset]::TryParse($header, [ref]$until)) {
+        return [math]::Max(0, [math]::Ceiling(($until - [datetimeoffset]::UtcNow).TotalSeconds))
+    }
+    if ($Message -match 'retry\s*after[^0-9]*(\d+)') { return [int]$matches[1] }
+    [math]::Min(120, $InitialDelay * [math]::Pow(2, $Attempt - 1) + (Get-Random -Maximum 3))
+}
+function Wait-AuditRetry {
+    param([string]$Description, [int]$Seconds, [int]$Count = 1)
+    if ($script:phase) {
+        $script:phase.Retries += $Count
+        $script:phase.Wait += $Seconds
+    }
+    Write-Warning "$Description. Retrying in ${Seconds}s."
+    Start-Sleep -Seconds $Seconds
+}
+function Wait-CredentialBudget {
+    param([int]$Count)
+    # Credential selections are limited to 150 requests per tenant per minute, including batch items.
+    $queue = $script:credentialRequests
+    while ($queue.Count + $Count -gt 150) {
+        $remaining = 60000 - ($runClock.ElapsedMilliseconds - $queue.Peek())
+        if ($remaining -gt 0) {
+            Write-Verbose "Pacing credential inventory for $remaining ms."
+            Start-Sleep -Milliseconds $remaining
+        }
+        $null = $queue.Dequeue()
+    }
+    for ($i = 0; $i -lt $Count; $i++) { $queue.Enqueue($runClock.ElapsedMilliseconds) }
+}
 function Invoke-WithRetry {
     param(
         [Parameter(Mandatory)][scriptblock]$Operation,
         [Parameter(Mandatory)][string]$Description,
         [int]$MaxAttempts = $MaxRetry,
-        [int]$InitialDelaySeconds = $InitialRetrySeconds
+        [int]$InitialDelaySeconds = $InitialRetrySeconds,
+        [ValidateSet('Graph', 'ARM')][string]$Service = 'Graph'
     )
     $attempt = 0
-    $retryDelay = $InitialDelaySeconds
     while ($attempt -lt $MaxAttempts) {
         $attempt++
-        try { return & $Operation } catch {
+        if ($script:phase) {
+            $script:phase[$Service]++
+            $startMs = $runClock.ElapsedMilliseconds
+        }
+        try {
+            # Buffer a single attempt so a failed SDK enumeration cannot emit a partial result twice.
+            $result = & $Operation
+            return $result
+        } catch {
             $msg = [string]$_.Exception.Message
+            $response = Get-PropertyValue $_.Exception 'Response'
+            $code = [int](Get-PropertyValue $response 'StatusCode')
+            if (-not $code -and $msg -match '\b([45]\d\d)\b') { $code = [int]$matches[1] }
+            if ($msg -match 'TooManyRequests|too many requests|throttl') { $code = 429 }
+            if ($code -eq 429 -and $script:phase) { $script:phase.Throttles++ }
+            if (-not $code -and $_.Exception -is [Management.Automation.RuntimeException]) { throw }
             if ($msg -match $script:NonRetryableErrorPattern) { throw }
+            if ($code -and $code -notin 408, 429, 500, 502, 503, 504) { throw }
             if ($attempt -ge $MaxAttempts) { throw }
-            if ($msg -match 'TooManyRequests|429|too many requests|throttl') {
-                $wait = $null
-                try {
-                    $h = $_.Exception.Response.Headers['Retry-After']
-                    if ($h) {
-                        $p = 0
-                        if ([int]::TryParse([string]$h, [ref]$p) -and $p -gt 0) { $wait = $p }
-                    }
-                } catch {
-                    Write-Verbose "Retry-After header unreadable: $($_.Exception.Message)"
+            $wait = Get-RetryDelay (Get-PropertyValue $response 'Headers') $attempt $msg $InitialDelaySeconds
+        } finally {
+            if ($script:phase) {
+                $elapsed = $runClock.ElapsedMilliseconds - $startMs
+                $script:phase.Times.Add($elapsed)
+                $script:phase.Total += $elapsed
+                if ($elapsed -gt $script:phase.Max) {
+                    $script:phase.Max = $elapsed
+                    $script:phase.Slowest = $Description
                 }
-                if (-not $wait -and $msg -match '(?i)retry\s*after[^0-9]*(\d+)') {
-                    $p = 0
-                    if ([int]::TryParse($matches[1], [ref]$p) -and $p -gt 0) { $wait = $p }
-                }
-                if (-not $wait -or $wait -lt 1) { $wait = [Math]::Min($retryDelay * 2, 120) }
-                Write-Warning "$Description throttled $attempt/$MaxAttempts. Waiting ${wait}s."
-                $retryDelay = [Math]::Min($wait * 2, 120)
-            } else {
-                $wait = [Math]::Min(30, [Math]::Pow(2, $attempt))
-                Write-Warning "$Description failed $attempt/$MaxAttempts. Waiting ${wait}s. $msg"
-            }
-            for ($r = $wait; $r -ge 1; $r--) {
-                Write-Host "  Waiting '$Description' - retry in ${r}s..." -ForegroundColor DarkYellow
-                Start-Sleep -Seconds 1
             }
         }
+        Wait-AuditRetry "$Description failed $attempt/$MaxAttempts (status $code)" $wait
     }
 }
 function Get-GraphCollection {
     param(
         [string]$Uri,
         [string]$Activity = 'Graph query',
-        [switch]$Quiet
+        [switch]$Quiet,
+        [hashtable]$Headers = @{},
+        [switch]$Stream
     )
     $all = [System.Collections.Generic.List[object]]::new()
     $next = $Uri
     $page = 0
+    $rows = 0
     while ($next) {
         $page++
-        $resp = Invoke-MgGraphRequest -Method GET -Uri $next
-        $items = Get-PropertyValue $resp 'value'
-        if ($items) {
-            foreach ($i in @($items)) { [void]$all.Add($i) }
-        } elseif ($resp) { [void]$all.Add($resp) }
+        $resp = Invoke-WithRetry -Description "$Activity page $page" -Operation {
+            if ($Uri -match 'keyCredentials') { Wait-CredentialBudget 1 }
+            Invoke-MgGraphRequest -Method GET -Uri $next -Headers $Headers -ErrorAction Stop
+        }
+        if ($null -eq $resp -or $null -eq $resp['value']) { throw "$Activity page $page has no collection." }
+        $rows += $resp['value'].Count
+        if ($Stream) { $resp['value'] } else { foreach ($item in $resp['value']) { $all.Add($item) } }
+        if ($script:phase) { $script:phase.Pages++; $script:phase.Objects += $resp['value'].Count }
         $next = Get-PropertyValue $resp '@odata.nextLink'
         if (-not $Quiet -and ($page -eq 1 -or $page % 10 -eq 0 -or -not $next)) {
-            Write-Host "  $Activity page $page, rows: $($all.Count)" -ForegroundColor DarkGray
+            Write-Host "  $Activity page $page, rows: $rows" -ForegroundColor DarkGray
         }
     }
     $all
@@ -546,11 +657,14 @@ function Get-AzRestCollection {
     $next = $Uri
     while ($next) {
         try {
-            $resp = Invoke-RestMethod -Method GET -Uri $next -Headers @{ Authorization = "Bearer $token" } -ErrorAction Stop
+            $resp = Invoke-WithRetry -Service ARM -Description $Activity -Operation {
+                Invoke-RestMethod -Method GET -Uri $next -Headers @{ Authorization = "Bearer $token" } -ErrorAction Stop
+            }
         } catch {
-            Write-Warning "$Activity failed: $($_.Exception.Message)"
+            Write-CollectionFailure "$Activity failed: $($_.Exception.Message)"
             break
         }
+        if ($script:phase) { $script:phase.Pages++; $script:phase.Objects += @($resp.value).Count }
         foreach ($item in @(Get-PropertyValue $resp 'value')) { $null = $all.Add($item) }
         $next = [string](Get-PropertyValue $resp 'nextLink')
     }
@@ -561,7 +675,8 @@ function Get-GraphBatchResponseMap {
     param(
         [object[]]$RequestItems,
         [string]$ApiVersion,
-        [string]$Activity
+        [string]$Activity,
+        [switch]$AllowNotFound
     )
     $map = @{}
     if (-not $RequestItems) { return $map }
@@ -569,13 +684,73 @@ function Get-GraphBatchResponseMap {
     for ($c = 0; $c -lt $chunks; $c++) {
         $s = $c * $BatchSize
         $e = [Math]::Min($s + $BatchSize - 1, $RequestItems.Count - 1)
-        $chunk = if ($s -eq $e) { @($RequestItems[$s]) } else { @($RequestItems[$s..$e]) }
-        $body = @{
-            requests = @($chunk | ForEach-Object { @{ id = [string]$_.Key; method = 'GET'; url = [string]$_.Url } })
-        } | ConvertTo-Json -Depth 6
-        $resp = Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/$ApiVersion/`$batch" -Body $body -ContentType 'application/json'
-        foreach ($r in $resp.responses) { $map[[string]$r.id] = $r }
-        Write-Host "  $Activity batch $($c+1) of $chunks completed." -ForegroundColor DarkGray
+        $pending = @{}
+        foreach ($item in $RequestItems[$s..$e]) {
+            $id = [string]$item.Key
+            $request = @{ id = $id; method = 'GET'; url = [string]$item.Url }
+            if ($item.Url -match '/microsoft\.graph\.group\?') { $request.headers = @{ ConsistencyLevel = 'eventual' } }
+            $pending[$id] = $request
+        }
+        for ($round = 1; $pending.Count; $round++) {
+            $body = @{ requests = @($pending.Values) } | ConvertTo-Json -Depth 6 -Compress
+            try {
+                $resp = Invoke-WithRetry -Description "$Activity batch $($c+1)" -Operation {
+                    $credentialCount = @($pending.Values | Where-Object { $_.url -match 'keyCredentials' }).Count
+                    if ($credentialCount) { Wait-CredentialBudget $credentialCount }
+                    if ($script:phase) { $script:phase.Items += $pending.Count }
+                    Invoke-MgGraphRequest -Method POST -Uri "https://graph.microsoft.com/$ApiVersion/`$batch" -Body $body -ContentType 'application/json' -ErrorAction Stop
+                }
+            } catch {
+                Write-CollectionFailure "$Activity batch $($c+1) incomplete ($($pending.Count) requests): $($_.Exception.Message)"
+                break
+            }
+            $wait = 0
+            $seen = @{}
+            foreach ($r in $resp.responses) {
+                $id = [string]$r.id
+                if (-not $pending.ContainsKey($id)) { throw "Unexpected $Activity response ID: $id" }
+                $seen[$id] = $true
+                $status = [int]$r.status
+                if ($status -eq 429 -and $script:phase) { $script:phase.Throttles++ }
+                if ($status -in 408, 429, 500, 502, 503, 504 -and $round -lt $MaxRetry) {
+                    $delay = Get-RetryDelay (Get-PropertyValue $r 'headers') $round
+                    $wait = [math]::Max([int]$wait, [int]$delay)
+                    continue
+                }
+                $pending.Remove($id)
+                if ($status -ge 200 -and $status -lt 300) {
+                    $nextPage = [string](Get-PropertyValue $r.body '@odata.nextLink')
+                    if ($script:phase) {
+                        $script:phase.Pages++
+                        $script:phase.Objects += $(if ($null -ne $r.body['value']) { $r.body['value'].Count } else { 1 })
+                    }
+                    if ($nextPage) {
+                        try {
+                            $more = @(Get-GraphCollection -Uri $nextPage -Activity "$Activity continuation $id" -Quiet -Headers @{ ConsistencyLevel = 'eventual' })
+                            $r.body['value'] = @($r.body['value']) + $more
+                            $r.body.Remove('@odata.nextLink')
+                        } catch {
+                            Write-CollectionFailure "$Activity continuation failed for $id`: $($_.Exception.Message)"
+                            continue
+                        }
+                    }
+                } elseif (-not ($AllowNotFound -and $status -eq 404)) {
+                    $reason = Get-NestedProp (Get-PropertyValue $r 'body') 'error' 'code'
+                    Write-CollectionFailure "$Activity failed for $id (HTTP $status $reason)."
+                }
+                $map[$id] = $r
+            }
+            foreach ($id in @($pending.Keys)) {
+                if (-not $seen.ContainsKey($id)) {
+                    $pending.Remove($id)
+                    Write-CollectionFailure "$Activity missing response for $id."
+                }
+            }
+            if ($pending.Count) { Wait-AuditRetry "$Activity`: $($pending.Count) transient batch errors" $wait $pending.Count }
+        }
+        if ($chunks -gt 1 -and ($c % 10 -eq 0 -or $c -eq $chunks - 1)) {
+            Write-Host "  $Activity batch $($c+1) of $chunks completed." -ForegroundColor DarkGray
+        }
     }
     $map
 }
@@ -611,7 +786,9 @@ function Get-PrincipalType {
     if ($null -eq $A) { return $null }
     $pt = Get-PropertyValue $A 'PrincipalType'
     if ($pt) { return ([string]$pt).ToLowerInvariant() }
-    $od = Get-NestedProp (Get-PropertyValue $A 'Principal') 'AdditionalProperties' '@odata.type'
+    $principal = Get-PropertyValue $A 'Principal'
+    $od = Get-PropertyValue $principal '@odata.type'
+    if (-not $od) { $od = Get-NestedProp $principal 'AdditionalProperties' '@odata.type' }
     if ($od) { return (([string]$od) -replace '^#microsoft\.graph\.', '').ToLowerInvariant() }
     $null
 }
@@ -642,8 +819,8 @@ function Join-Names {
             $gid = Get-PrincipalId $it
             $gname = if ($p) { Get-DisplayName $p } else { $gid }
             if (-not $gname) { continue }
-            $status = if ($gid -and $script:bp1GroupChecked.ContainsKey($gid)) {
-                if ($script:bp1GroupChecked[$gid]) { 'Yes' } else { 'No' }
+            $status = if ($gid -and $null -ne $script:pimGroupEnabledCache[$gid]) {
+                if ($script:pimGroupEnabledCache[$gid]) { 'Yes' } else { 'No' }
             } else { 'Unknown' }
             $window = if ($Mode -eq 'Active') { "; $(Get-EntraAssignmentWindow $it)" } else { '' }
             $null = $entries.Add("$gname [PIM-enabled-group: $status$window]")
@@ -740,8 +917,8 @@ function Get-GroupMembershipLabel {
     $label = $gname
     if ($script:groupAccessPackageMap.ContainsKey($gid) -and $script:userAccessPackageMap.ContainsKey($UserId)) {
         $matched = @($script:groupAccessPackageMap[$gid] | Where-Object {
-                $script:userAccessPackageMap[$UserId] -contains $_
-            } | Sort-Object -Unique)
+                $script:userAccessPackageMap[$UserId].Contains($_)
+            } | ForEach-Object { $packageNames[$_] } | Sort-Object -Unique)
         if ($matched.Count) { $label = "{0} [Access Package: {1}]" -f @($gname, ($matched -join ', ')) }
     }
     $script:membershipLabelGroupId[$label] = $gid
@@ -793,102 +970,169 @@ function Get-UserGroupColumns {
     }
 }
 # --- Dynamic-membership detection --- PIM for Groups CANNOT be enabled on a dynamic group; the PIM endpoints answer "[ResourceTypeNotSupported] : Resource type not supported for onboarding". Checking membership type first skips those calls entirely (and the retry storm they caused).
+function Set-GroupDetail {
+    param($Group)
+    $id = [string]$Group.Id
+    $script:groupIsDynamicCache[$id] = (Get-PropertyValue $Group 'groupTypes') -contains 'DynamicMembership' -or -not [string]::IsNullOrWhiteSpace((Get-PropertyValue $Group 'membershipRule'))
+    $script:groupDetailCache[$id] = [pscustomobject]@{
+        Name = Coalesce $Group.DisplayName $id
+        RoleAssignable = $(if (Get-PropertyValue $Group 'isAssignableToRole') { 'Yes' } else { 'No' })
+    }
+}
 function Test-GroupIsDynamic {
     param([Parameter(Mandatory)][string]$GroupId)
-    if ($script:groupIsDynamicCache.ContainsKey($GroupId)) { return $script:groupIsDynamicCache[$GroupId] }
-    $isDyn = $false
-    try {
-        $g = Get-MgGroup -GroupId $GroupId -Property 'groupTypes,membershipRule' -ErrorAction Stop
-        $types = @(Get-PropertyValue $g 'GroupTypes')
-        $rule = [string](Get-PropertyValue $g 'MembershipRule')
-        $isDyn = ($types -contains 'DynamicMembership') -or -not [string]::IsNullOrWhiteSpace($rule)
-    } catch {
-        Write-Warning "Membership-type lookup failed for group ${GroupId}: $($_.Exception.Message)"
-    }
-    $script:groupIsDynamicCache[$GroupId] = $isDyn
-    $isDyn
+    $script:groupIsDynamicCache[$GroupId]
 }
-# --- PIM for Groups detection --- Uses the *Schedules endpoints and IGNORES assignmentType 'Assigned'. assignmentScheduleInstances also returns PERMANENT members, so testing instances made every group with any member score Yes. Only an eligibility schedule, or an assignment actually ACTIVATED through PIM, proves PIM for Groups is in use. Cached: both group sheets ask about the same groups.
-function Test-GroupHasPimForGroups {
-    param([Parameter(Mandatory)][string]$GroupId)
-    if ($script:pimGroupEnabledCache.ContainsKey($GroupId)) { return $script:pimGroupEnabledCache[$GroupId] }
-    if (Test-GroupIsDynamic -GroupId $GroupId) {
-        Write-Host "    Skipping PIM check for dynamic group ${GroupId} (PIM for Groups is not supported on dynamic membership)." -ForegroundColor DarkGray
-        $script:pimGroupEnabledCache[$GroupId] = $false
-        return $false
+function Read-GroupMembers {
+    param([string[]]$GroupIds)
+    $missing = @($GroupIds | Where-Object {
+            -not $script:groupMemberUserMap.ContainsKey($_) -and -not $script:groupMemberFailureCache.Contains($_)
+        })
+    if ($script:phase) {
+        $script:phase.Hits += $GroupIds.Count - $missing.Count
+        $script:phase.Misses += $missing.Count
     }
-    $result = $false
-    try {
-        $elig = @(Invoke-WithRetry -Description "PIM eligibility schedules $GroupId" -Operation {
-                Get-MgIdentityGovernancePrivilegedAccessGroupEligibilitySchedule -Filter "groupId eq '$GroupId'" -ErrorAction Stop
-            } | Where-Object {
-                $a = [string](Get-PropertyValue $_ 'AccessId')
-                -not $a -or $a -ieq 'member'
-            })
-        if ($elig.Count) { $result = $true }
-    } catch {
-        if ([string]$_.Exception.Message -notmatch $script:NonRetryableErrorPattern) {
-            Write-Warning "PIM for Groups eligibility check failed for group ${GroupId}: $($_.Exception.Message)"
+    for ($offset = 0; $offset -lt $missing.Count; $offset += $BatchSize) {
+        $ids = $missing[$offset..([math]::Min($offset + $BatchSize, $missing.Count) - 1)]
+        $requests = foreach ($id in $ids) {
+            @{ Key = $id; Url = "/groups/$id/transitiveMembers?`$select=id&`$top=999" }
+        }
+        $responses = Get-GraphBatchResponseMap -RequestItems @($requests) -ApiVersion v1.0 -Activity 'Transitive members'
+        foreach ($id in $ids) {
+            $r = $responses[$id]
+            if (-not $r -or $r.status -ne 200 -or $null -eq $r.body['value']) {
+                $groupFailures.Add($id)
+                $null = $script:groupMemberFailureCache.Add($id)
+                if ($r -and $r.status -eq 200) { Write-CollectionFailure "Missing membership collection for $id." }
+                continue
+            }
+            $users = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $sps = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            if ($script:phase -and $r.body.value.Count -gt $script:phase.Size) {
+                $script:phase.Size = $r.body.value.Count
+                $script:phase.Largest = $id
+            }
+            $valid = $true
+            foreach ($member in $r.body.value) {
+                if (-not $member['id'] -or -not $member['@odata.type']) { $valid = $false; break }
+                switch ($member['@odata.type']) {
+                    '#microsoft.graph.user' { $null = $users.Add($member.id) }
+                    '#microsoft.graph.servicePrincipal' { $null = $sps.Add($member.id) }
+                }
+            }
+            if (-not $valid) {
+                $groupFailures.Add($id)
+                $null = $script:groupMemberFailureCache.Add($id)
+                Write-CollectionFailure "Transitive membership for $id is missing object IDs or types."
+                continue
+            }
+            # Cache a successful empty set, never an interrupted enumeration.
+            $script:groupMemberUserMap[$id] = $users
+            $script:groupSpMemberMap[$id] = $sps
         }
     }
-    if (-not $result) {
-        try {
-            $act = @(Get-GraphCollection -Uri "https://graph.microsoft.com/v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules?`$filter=groupId eq '$GroupId'" -Activity "PIM assignment schedules $GroupId" -Quiet | Where-Object {
-                    ([string](Get-PropertyValue $_ 'accessId')) -ieq 'member' -and ([string](Get-PropertyValue $_ 'assignmentType')) -ine 'Assigned'
-                })
-            if ($act.Count) { $result = $true }
-        } catch {
-            if ([string]$_.Exception.Message -notmatch $script:NonRetryableErrorPattern) {
-                Write-Warning "PIM for Groups assignment check failed for group ${GroupId}: $($_.Exception.Message)"
+}
+# --- PIM for Groups detection --- Uses the *Schedules endpoints and IGNORES assignmentType 'Assigned'. assignmentScheduleInstances also returns PERMANENT members, so testing instances made every group with any member score Yes. Only an eligibility schedule, or an assignment actually ACTIVATED through PIM, proves PIM for Groups is in use. Cached: both group sheets ask about the same groups.
+function Read-GroupPim {
+    param([string[]]$GroupIds)
+    $ids = @($GroupIds | Where-Object { -not $script:pimGroupEnabledCache.ContainsKey($_) })
+    if (-not $ids.Count) { return }
+    $metadata = @(foreach ($id in $ids) {
+            if (-not $script:groupDetailCache.ContainsKey($id)) {
+                @{ Key = $id; Url = "/groups/${id}?`$select=$groupProperties" }
+            }
+        })
+    $details = Get-GraphBatchResponseMap $metadata v1.0 'Group properties'
+    foreach ($id in $details.Keys) {
+        if ($details[$id].status -eq 200) { Set-GroupDetail $details[$id].body }
+    }
+    $eligibility = @(foreach ($id in $ids) {
+            if ($script:groupIsDynamicCache[$id]) {
+                $script:pimGroupEnabledCache[$id] = $false
+            } else {
+                @{ Key = $id; Url = "$groupPimPath/eligibilitySchedules?`$filter=groupId eq '$id'&`$expand=principal" }
+            }
+        })
+    $schedules = Get-GraphBatchResponseMap $eligibility v1.0 'PIM eligibility schedules'
+    $assignments = @(foreach ($request in $eligibility) {
+            $id = $request.Key
+            $r = $schedules[$id]
+            $script:pimGroupEnabledCache[$id] = $null
+            if ($r -and $r.status -eq 200) {
+                $script:pimGroupEnabledCache[$id] = $false
+                foreach ($entry in $r.body.value) {
+                    $principalId = [string](Get-PrincipalId $entry)
+                    if ($entry['accessId'] -eq 'owner') {
+                        Add-UniqueMapValue -Map $script:groupEligibleOwners -Key $id -Value $principalId
+                    } elseif (-not $entry['accessId'] -or $entry.accessId -eq 'member') {
+                        $script:pimGroupEnabledCache[$id] = $true
+                        if ((Get-PrincipalType $entry) -ne 'group') {
+                            Add-UniqueMapValue -Map $script:groupPimEligibleMemberMap -Key $id -Value $principalId
+                        }
+                    }
+                }
+            }
+            if (-not $script:pimGroupEnabledCache[$id]) {
+                @{ Key = $id; Url = "$groupPimPath/assignmentSchedules?`$filter=groupId eq '$id'&`$select=accessId,assignmentType" }
+            }
+        })
+    $activeSchedules = Get-GraphBatchResponseMap $assignments v1.0 'PIM assignment schedules'
+    foreach ($request in $assignments) {
+        $id = $request.Key
+        $r = $activeSchedules[$id]
+        if (-not $r -or $r.status -ne 200) {
+            $script:pimGroupEnabledCache[$id] = $null
+            continue
+        }
+        foreach ($entry in $r.body.value) {
+            if ($entry.accessId -eq 'member' -and $entry['assignmentType'] -ne 'Assigned') {
+                $script:pimGroupEnabledCache[$id] = $true
+                break
             }
         }
     }
-    $script:pimGroupEnabledCache[$GroupId] = $result
-    $result
 }
 # --- PIM-for-Groups eligible MEMBER user ids for a group (users who can activate standing membership) ---
 function Get-GroupPimEligibleMemberIds {
     param([Parameter(Mandatory)][string]$GroupId)
-    $ids = [System.Collections.Generic.List[string]]::new()
-    if (Test-GroupIsDynamic -GroupId $GroupId) { return $ids }
-    try {
-        $sched = @(Invoke-WithRetry -Description "PIM eligible members $GroupId" -Operation {
-                Get-MgIdentityGovernancePrivilegedAccessGroupEligibilitySchedule -Filter "groupId eq '$GroupId'" -ExpandProperty principal -ErrorAction Stop
-            })
-        foreach ($e in $sched) {
-            if (-not $e) { continue }
-            $access = [string](Get-PropertyValue $e 'AccessId')
-            if ($access -and $access -ine 'member') { continue }
-            if ((Get-PrincipalType $e) -eq 'group') { continue }
-            $mid = Get-PrincipalId $e
-            if ($mid) { $null = $ids.Add([string]$mid) }
-        }
-    } catch {
-        if ([string]$_.Exception.Message -notmatch $script:NonRetryableErrorPattern) {
-            Write-Warning "PIM eligible member lookup failed for group ${GroupId}: $($_.Exception.Message)"
-        }
-    }
-    $ids
+    if ($script:groupPimEligibleMemberMap.ContainsKey($GroupId)) { $script:groupPimEligibleMemberMap[$GroupId] }
 }
 function Get-GroupMemberUpns {
     param([Parameter(Mandatory)][string]$GroupId)
     if ($script:groupMemberUpnCache.ContainsKey($GroupId)) { return $script:groupMemberUpnCache[$GroupId] }
     $names = [System.Collections.Generic.List[string]]::new()
-    $out = ''
-    try {
-        foreach ($member in @(Get-MgGroupTransitiveMember -GroupId $GroupId -All -ErrorAction Stop)) {
-            $id = [string](Get-PropertyValue $member 'Id')
-            if ($id -and $bulkUserLookup.ContainsKey($id)) {
-                $upn = [string](Get-PropertyValue $bulkUserLookup[$id] 'userPrincipalName')
-                if ($upn) { $null = $names.Add($upn) }
-            }
+    foreach ($id in $script:groupMemberUserMap[$GroupId]) {
+        if ($bulkUserLookup.ContainsKey($id)) {
+            $upn = [string]$bulkUserLookup[$id]['userPrincipalName']
+            if ($upn) { $names.Add($upn) }
         }
-        $out = ($names | Sort-Object -Unique) -join "`n"
-    } catch {
-        Write-Warning "Member lookup failed for ${GroupId}: $($_.Exception.Message)"
     }
+    $out = ($names | Sort-Object -Unique) -join "`n"
     $script:groupMemberUpnCache[$GroupId] = $out
     $out
+}
+function Read-GroupReportData {
+    param([string[]]$GroupIds)
+    $requests = @(foreach ($id in $GroupIds) {
+            @{ Key = "owners-$id"; Url = "/groups/$id/owners?`$select=id,displayName,userPrincipalName" }
+            @{ Key = "nested-$id"; Url = "/groups/$id/members/microsoft.graph.group?`$select=id,displayName&`$count=true&`$top=999" }
+            if ($script:pimGroupEnabledCache[$id]) {
+                foreach ($kind in 'eligibilityScheduleInstances', 'assignmentScheduleInstances') {
+                    @{ Key = "$kind-$id"; Url = "$groupPimPath/${kind}?`$filter=groupId eq '$id'" }
+                }
+                @{ Key = "policy-$id"; Url = "/policies/roleManagementPolicyAssignments?`$filter=scopeId eq '$id' and scopeType eq 'Group'" }
+            }
+        })
+    $script:groupReport = Get-GraphBatchResponseMap $requests v1.0 'Group owners, nested groups and PIM'
+    $rules = @(foreach ($id in $GroupIds) {
+            $policy = $script:groupReport["policy-$id"]
+            if (-not $policy -or $policy.status -ne 200) { continue }
+            $member = $policy.body.value | Where-Object { $_.roleDefinitionId -eq 'member' } | Select-Object -First 1
+            if ($member -and $member.policyId) {
+                @{ Key = "rules-$id"; Url = "/policies/roleManagementPolicies/$($member.policyId)/rules" }
+            }
+        })
+    $script:groupRules = Get-GraphBatchResponseMap $rules v1.0 'Group policy rules'
 }
 # ${Kind} MUST be delimited: PowerShell accepts '?' as part of a variable name, so "$Kind?`$filter=" parses as the variable $Kind? and throws under Set-StrictMode. Active membership excludes open-ended assignmentType 'Assigned' - assignmentScheduleInstances returns PERMANENT members too, which previously listed ordinary members as PIM-active.
 function Get-PimGroupMemberUpns {
@@ -897,9 +1141,9 @@ function Get-PimGroupMemberUpns {
         [ValidateSet('assignmentScheduleInstances', 'eligibilityScheduleInstances')][string]$Kind
     )
     $names = [System.Collections.Generic.List[string]]::new()
-    try {
-        $uri = "https://graph.microsoft.com/v1.0/identityGovernance/privilegedAccess/group/${Kind}?`$filter=groupId eq '$GroupId'"
-        foreach ($item in @(Get-GraphCollection -Uri $uri -Activity "PIM group members $GroupId" -Quiet)) {
+    $response = $script:groupReport["$Kind-$GroupId"]
+    if ($response -and $response.status -eq 200) {
+        foreach ($item in $response.body.value) {
             if (([string](Get-PropertyValue $item 'accessId')) -ine 'member') { continue }
             if ($Kind -eq 'assignmentScheduleInstances' -and ([string](Get-PropertyValue $item 'assignmentType')) -ieq 'Assigned' -and -not (Get-PropertyValue $item 'endDateTime')) { continue }
             $id = [string](Get-PropertyValue $item 'principalId')
@@ -908,8 +1152,6 @@ function Get-PimGroupMemberUpns {
                 if ($upn) { $null = $names.Add($upn) }
             }
         }
-    } catch {
-        Write-Warning "PIM membership lookup failed for ${GroupId} (${Kind}): $($_.Exception.Message)"
     }
     ($names | Sort-Object -Unique) -join "`n"
 }
@@ -917,25 +1159,17 @@ function Get-PimGroupMemberUpns {
 function Get-AuthMethodsMap {
     param([string[]]$UserIds)
     $map = @{}
-    $denied = 0
-    $resp = Get-GraphBatchResponseMap -RequestItems @($UserIds | ForEach-Object {
-            [pscustomobject]@{ Key = $_; Url = "/reports/authenticationMethods/userRegistrationDetails/$_" }
-        }) -ApiVersion 'v1.0' -Activity 'Authentication methods'
-    foreach ($uid in @($UserIds)) {
-        if (-not $resp.ContainsKey($uid)) { continue }
-        $status = [int](Get-PropertyValue $resp[$uid] 'status')
-        if ($status -ge 200 -and $status -lt 300) {
-            $map[$uid] = @(Get-PropertyValue (Get-PropertyValue $resp[$uid] 'body') 'methodsRegistered' | Where-Object { $_ } | ForEach-Object { [string]$_ })
-        } elseif ($status -eq 403) {
-            $denied++
-        }
+    foreach ($uid in $UserIds) {
+        if ($registrationMethods.ContainsKey($uid)) { $map[$uid] = $registrationMethods[$uid] }
     }
-    $allDenied = [bool]($denied -and -not $map.Count)
+    $allDenied = $registrationError -match '403|Forbidden|Authorization_RequestDenied'
     [PSCustomObject]@{
         Map    = $map
         Denied = $allDenied
         Status = $(if ($allDenied) {
                 'not readable (403): the signed-in account needs Reports Reader, Security Reader or Global Reader'
+            } elseif ($registrationError) {
+                "not readable: $registrationError"
             } else {
                 "read for $($map.Count) of $(@($UserIds).Count) privileged account(s)"
             })
@@ -951,7 +1185,7 @@ function Get-PhishingResistantStatus {
     if ($null -eq $Methods) { return $(if ($Denied) { 'Unknown (403)' } else { 'Unknown' }) }
     if (@($Methods | Where-Object { $PhishingResistantMethods -contains $_ }).Count) { 'Yes' } else { 'No' }
 }
-# --- PIM for Groups policy detail --- Enabled comes from Test-GroupHasPimForGroups; the policy is read ONLY to fill Max activation / Justification once PIM is proven in use.
+# --- PIM for Groups policy detail --- Enabled comes from Read-GroupPim; the policy is read ONLY to fill Max activation / Justification once PIM is proven in use.
 # Rule lookup MUST index [0]: "if ($rule = @($rules|Where-Object{..}|Select-Object -First 1))" made $rule a ONE-ELEMENT ARRAY, so Get-PropertyValue inspected the array's own members (Length/Count) and returned null - Max activation stayed blank and the Justification -match ran over an empty collection, emitting a fabricated 'No' on every row. JustificationRequired is left BLANK when the rule cannot be resolved, so a missing reading is never shown as a real 'No'.
 function Get-PimGroupPolicyDetail {
     param([Parameter(Mandatory)][string]$GroupId)
@@ -962,16 +1196,22 @@ function Get-PimGroupPolicyDetail {
         $script:pimGroupPolicyCache[$GroupId] = $out
         return $out
     }  # dynamic groups cannot be onboarded to PIM for Groups at all
-    if (Test-GroupHasPimForGroups -GroupId $GroupId) {
+    if ($null -eq $script:pimGroupEnabledCache[$GroupId]) { $out.Enabled = 'Unknown' }
+    if ($script:pimGroupEnabledCache[$GroupId]) {
         $out.Enabled = 'Yes'
         $assignment = $null
         foreach ($apiVersion in @('v1.0', 'beta')) {
             try {
-                $all = @(Get-GraphCollection -Uri "https://graph.microsoft.com/$apiVersion/policies/roleManagementPolicyAssignments?`$filter=scopeId eq '$GroupId' and scopeType eq 'Group'" -Activity "PIM policy assignment $GroupId" -Quiet)
-                $assignment = @($all | Where-Object {
+                $all = @(if ($apiVersion -eq 'v1.0') {
+                        $r = $script:groupReport["policy-$GroupId"]
+                        if ($r -and $r.status -eq 200) { $r.body.value }
+                    } else {
+                        Get-GraphCollection -Uri "https://graph.microsoft.com/$apiVersion/policies/roleManagementPolicyAssignments?`$filter=scopeId eq '$GroupId' and scopeType eq 'Group'" -Activity "PIM policy assignment $GroupId" -Quiet
+                    })
+                $assignment = $all | Where-Object {
                         ([string](Get-PropertyValue $_ 'roleDefinitionId')) -ieq 'member'
-                    })[0]
-                if (-not $assignment) { $assignment = @($all)[0] }
+                    } | Select-Object -First 1
+                if (-not $assignment -and $all.Count) { $assignment = $all[0] }
                 if ($assignment) { break }
             } catch {
                 Write-Warning "PIM policy assignment lookup failed for ${GroupId}: $($_.Exception.Message)"
@@ -996,7 +1236,12 @@ function Get-PimGroupPolicyDetail {
                             U = "policies/roleManagementPolicies/${policyId}?`$expand=rules"
                         })) {
                     try {
-                        $resp = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/$($attempt.V)/$($attempt.U)" -ErrorAction Stop
+                        $cached = $script:groupRules["rules-$GroupId"]
+                        $resp = if ($cached -and $cached.status -eq 200 -and $attempt.V -eq 'v1.0' -and $attempt.U.EndsWith('/rules')) {
+                            $cached.body
+                        } else {
+                            Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/$($attempt.V)/$($attempt.U)" -ErrorAction Stop
+                        }
                         $rules = @(Get-PropertyValue $resp 'value')
                         if (-not $rules.Count) { $rules = @(Get-PropertyValue $resp 'rules') }
                         if ($rules.Count) { break }
@@ -1005,15 +1250,15 @@ function Get-PimGroupPolicyDetail {
                     }
                 }
                 if ($rules.Count) {
-                    $expRule = @($rules | Where-Object {
+                    $expRule = $rules | Where-Object {
                             ([string](Get-PropertyValue $_ 'id')) -eq 'Expiration_EndUser_Assignment'
-                        })[0]
+                        } | Select-Object -First 1
                     if ($expRule) {
                         $out.MaxActivation = [string](Coalesce (Get-PropertyValue $expRule 'maximumDuration') (Get-NestedProp $expRule 'additionalProperties' 'maximumDuration'))
                     }
-                    $enaRule = @($rules | Where-Object {
+                    $enaRule = $rules | Where-Object {
                             ([string](Get-PropertyValue $_ 'id')) -eq 'Enablement_EndUser_Assignment'
-                        })[0]
+                        } | Select-Object -First 1
                     if ($enaRule) {
                         $enabledRules = @(Get-PropertyValue $enaRule 'enabledRules')
                         if (-not $enabledRules.Count) {
@@ -1309,16 +1554,7 @@ function Add-Finding {
 function Get-GroupDetail {
     param([Parameter(Mandatory)][string]$GroupId)
     if ($script:groupDetailCache.ContainsKey($GroupId)) { return $script:groupDetailCache[$GroupId] }
-    $d = [PSCustomObject]@{ Name = $GroupId; RoleAssignable = 'Unknown' }
-    try {
-        $g = Get-MgGroup -GroupId $GroupId -Property 'displayName,isAssignableToRole' -ErrorAction Stop
-        $d.Name = [string](Coalesce (Get-PropertyValue $g 'DisplayName') $GroupId)
-        $d.RoleAssignable = if ((Get-PropertyValue $g 'IsAssignableToRole') -eq $true) { 'Yes' } else { 'No' }
-    } catch {
-        Write-Warning "Group lookup failed for ${GroupId}: $($_.Exception.Message)"
-    }
-    $script:groupDetailCache[$GroupId] = $d
-    $d
+    [PSCustomObject]@{ Name = $GroupId; RoleAssignable = 'Unknown' }
 }
 function Get-OwnerLabel {
     param(
@@ -1352,26 +1588,15 @@ function Get-GroupOwnerDetail {
     param([Parameter(Mandatory)][string]$GroupId)
     if ($script:groupOwnerCache.ContainsKey($GroupId)) { return $script:groupOwnerCache[$GroupId] }
     $owners, $eligible = @{}, @{}
-    try {
-        foreach ($o in @(Get-GraphCollection -Uri "https://graph.microsoft.com/v1.0/groups/$GroupId/owners?`$select=id,displayName,userPrincipalName" -Activity "Group owners $GroupId" -Quiet)) {
+    $response = $script:groupReport["owners-$GroupId"]
+    if ($response -and $response.status -eq 200) {
+        foreach ($o in $response.body.value) {
             $id = [string](Get-PropertyValue $o 'id')
             if ($id) { $owners[$id] = Get-OwnerLabel -Id $id -Object $o }
         }
-    } catch {
-        Write-Warning "Owner lookup failed for ${GroupId}: $($_.Exception.Message)"
     }
-    if (-not (Test-GroupIsDynamic -GroupId $GroupId)) {
-        try {
-            foreach ($e in @(Get-GraphCollection -Uri "https://graph.microsoft.com/v1.0/identityGovernance/privilegedAccess/group/eligibilitySchedules?`$filter=groupId eq '$GroupId'" -Activity "PIM eligible owners $GroupId" -Quiet)) {
-                if (([string](Get-PropertyValue $e 'accessId')) -ine 'owner') { continue }
-                $id = [string](Get-PropertyValue $e 'principalId')
-                if ($id) { $eligible[$id] = Get-OwnerLabel -Id $id -Object $null }
-            }
-        } catch {
-            if ([string]$_.Exception.Message -notmatch $script:NonRetryableErrorPattern) {
-                Write-Warning "PIM eligible owner lookup failed for ${GroupId}: $($_.Exception.Message)"
-            }
-        }
+    foreach ($id in $script:groupEligibleOwners[$GroupId]) {
+        $eligible[$id] = Get-OwnerLabel -Id $id -Object $null
     }
     $notTier0 = @(@($owners.Keys) + @($eligible.Keys) | Sort-Object -Unique | Where-Object {
             -not ($script:userRoleMap.ContainsKey($_) -and (Get-HighestTier -RoleNames @($script:userRoleMap[$_])) -eq 'Tier0')
@@ -1406,15 +1631,14 @@ function Get-NestedGroupNames {
     param([Parameter(Mandatory)][string]$GroupId)
     if ($script:groupNestedCache.ContainsKey($GroupId)) { return $script:groupNestedCache[$GroupId] }
     $names = @()
-    try {
+    $response = $script:groupReport["nested-$GroupId"]
+    if ($response -and $response.status -eq 200) {
         # An empty result comes back as the response envelope, which has no id.
-        $names = @(Get-GraphCollection -Uri "https://graph.microsoft.com/v1.0/groups/$GroupId/members/microsoft.graph.group?`$select=id,displayName" -Activity "Nested groups $GroupId" -Quiet | Where-Object {
+        $names = @($response.body.value | Where-Object {
                 Get-PropertyValue $_ 'id'
             } | ForEach-Object {
                 [string](Coalesce (Get-PropertyValue $_ 'displayName') (Get-PropertyValue $_ 'id'))
             } | Sort-Object -Unique)
-    } catch {
-        Write-Warning "Nested group lookup failed for ${GroupId}: $($_.Exception.Message)"
     }
     $script:groupNestedCache[$GroupId] = $names
     $names
@@ -1455,15 +1679,40 @@ function Get-PermanentGroupMembers {
 function Test-UserHasStandingAccess {
     param([Parameter(Mandatory)][string]$UserId)
     if ($script:directActiveAssignments.ContainsKey($UserId) -and @($script:directActiveAssignments[$UserId]).Count) { return $true }
-    foreach ($gid in @($script:groupActiveRoleMap.Keys)) {
-        if ($script:groupMemberUserMap.ContainsKey($gid) -and $script:groupMemberUserMap[$gid].Contains($UserId)) { return $true }
-    }
+    if ($script:standingGroupUsers.Contains($UserId)) { return $true }
     foreach ($p in @(if ($script:userAzureAccessMap.ContainsKey($UserId)) { $script:userAzureAccessMap[$UserId] })) {
         if ($AzurePrivilegedRoleArray -contains ($p -split ' @ ')[0] -and $p -notmatch 'PIM eligible|PIM-eligible member') { return $true }
     }
     $false
 }
 # --- Excel column-width helpers and sheet width presets ---
+function Split-LongCells {
+    param([object[]]$Rows, [string]$Sheet)
+    $rowNumber = 1
+    foreach ($row in $Rows) {
+        $rowNumber++
+        foreach ($column in $row.PSObject.Properties) {
+            $text = $column.Value
+            if ($text -isnot [string] -or $text.Length -le 32767) { continue }
+            # Keep the worksheet shape and preserve the entire value, including large group member lists.
+            $column.Value = "See Long values: $Sheet row $rowNumber, $($column.Name)"
+            $part = 0
+            while ($text.Length) {
+                $length = [math]::Min(32767, $text.Length)
+                if ($length -lt $text.Length) {
+                    $lineBreak = $text.LastIndexOf("`n", $length - 1)
+                    if ($lineBreak -ge 0) { $length = $lineBreak + 1 }
+                    elseif ([char]::IsHighSurrogate($text[$length - 1])) { $length-- }
+                }
+                $part++
+                $longValues.Add([pscustomobject]@{
+                        Sheet = $Sheet; Row = $rowNumber; Column = $column.Name; Part = $part; Text = $text.Substring(0, $length)
+                    })
+                $text = $text.Substring($length)
+            }
+        }
+    }
+}
 function Set-SheetWidths {
     param(
         [Parameter(Mandatory)]$Worksheet,
@@ -1499,14 +1748,12 @@ function Add-OtherGroupLabels {
     )
     foreach ($g in @($Groups)) {
         if (-not $g) { continue }
-        $gid = [string](Get-PropertyValue $g 'id')
+        $gid = [string]$g['id']
         if (-not $gid -or $ExcludeGroupIds.Contains($gid)) { continue }
-        $gname = Coalesce (Get-PropertyValue $g 'displayName') $gid
-        $rule = Get-PropertyValue $g 'membershipRule'
-        $types = Get-PropertyValue $g 'groupTypes'
-        $isDyn = $rule -or ($types -and ([string[]]$types) -contains 'DynamicMembership')
+        $gname = if ($g['displayName']) { $g.displayName } else { $gid }
+            $isDyn = $g['groupTypes'] -contains 'DynamicMembership'
         $label = "$gname ($(if ($isDyn){'Dynamic'}else{'Static'}))"
-        if (-not $Labels.Contains($label)) { $null = $Labels.Add($label) }
+        $null = $Labels.Add($label)
     }
 }
 function Build-UpnByRoleMap {
@@ -1562,6 +1809,8 @@ function Resolve-CaId {
     $n = $k
     if ($bulkUserLookup.ContainsKey($k)) {
         $n = [string](Coalesce (Get-PropertyValue $bulkUserLookup[$k] 'displayName') $k)
+    } elseif ($script:groupDetailCache.ContainsKey($k)) {
+        $n = $script:groupDetailCache[$k].Name
     } else {
         try {
             $o = Invoke-MgGraphRequest -Method GET -Uri ('https://graph.microsoft.com/beta/directoryObjects/{0}?$select=displayName' -f $k)
@@ -1576,7 +1825,8 @@ function Resolve-CaId {
 }
 function Remove-EmptyColumns {
     param([object[]]$Rows)
-    if (-not $Rows -or -not $Rows.Count) { return $Rows }
+    $Rows = @($Rows | Where-Object { $null -ne $_ })
+    if (-not $Rows.Count) { return @() }
     $keep = [System.Collections.Generic.List[string]]::new()
     foreach ($p in $Rows[0].PSObject.Properties.Name) {
         if (@($Rows | Where-Object {
@@ -1589,12 +1839,21 @@ function Build-ConditionalAccessRows {
     $sep = "`r`n"
     $locMap = @{}
     try {
-        foreach ($l in (Get-GraphCollection -Uri 'https://graph.microsoft.com/beta/identity/conditionalAccess/namedLocations?$top=999' -Activity 'CA named locations')) {
+        $locations = if ($ExportConditionalAccess) {
+            $script:exportLocations = Invoke-WithRetry -Description 'CA named locations' -Operation {
+                Get-MgBetaIdentityConditionalAccessNamedLocation -All -ErrorAction Stop
+            }
+            $script:exportLocations
+        } else {
+            Get-GraphCollection -Uri 'https://graph.microsoft.com/beta/identity/conditionalAccess/namedLocations?$top=999' -Activity 'CA named locations'
+        }
+        foreach ($l in $locations) {
             $id = [string](Get-PropertyValue $l 'id')
             if ($id) { $locMap[$id] = [string](Coalesce (Get-PropertyValue $l 'displayName') $id) }
         }
     } catch {
-        Write-Warning "CA named locations failed: $($_.Exception.Message)"
+        $script:locationsFailed = $true
+        Write-CollectionFailure "CA named locations failed: $($_.Exception.Message)"
     }
     $roleMap = @{}
     try {
@@ -1605,15 +1864,6 @@ function Build-ConditionalAccessRows {
     } catch {
         Write-Warning "CA role templates failed: $($_.Exception.Message)"
     }
-    $spMap = @{}
-    try {
-        foreach ($s in (Get-GraphCollection -Uri 'https://graph.microsoft.com/beta/servicePrincipals?$select=id,appId,displayName&$top=999' -Activity 'CA service principals')) {
-            $aid = [string](Get-PropertyValue $s 'appId')
-            if ($aid) { $spMap[$aid] = [string](Coalesce (Get-PropertyValue $s 'displayName') $aid) }
-        }
-    } catch {
-        Write-Warning "CA service principals failed: $($_.Exception.Message)"
-    }
     $netMap = @{}
     try {
         foreach ($n in (Get-GraphCollection -Uri 'https://graph.microsoft.com/beta/networkAccess/filteringProfiles' -Activity 'CA GSA profiles')) {
@@ -1623,13 +1873,7 @@ function Build-ConditionalAccessRows {
     } catch {
         Write-Verbose "GSA filtering profiles unavailable: $($_.Exception.Message)"
     }
-    $policies = @()
-    try {
-        $policies = @(Get-GraphCollection -Uri 'https://graph.microsoft.com/beta/identity/conditionalAccess/policies?$expand=*&$top=999' -Activity 'CA policies (documentation)')
-    } catch {
-        Write-Warning "CA policy fetch failed: $($_.Exception.Message)"
-        return @()
-    }
+    $policies = $caPolicies
     $rows = [System.Collections.Generic.List[object]]::new()
     foreach ($p in $policies) {
         try {
@@ -1668,8 +1912,8 @@ function Build-ConditionalAccessRows {
                     ExcludeGuestOrExternalUserTenants         = (@(Get-Path $egu 'externalTenants.members')) -join $sep
                     ExcludeGroups                             = (@(Get-PropertyValue $cu 'excludeGroups') | ForEach-Object { Resolve-CaId $_ }) -join $sep
                     ExcludeRoles                              = (@(Get-PropertyValue $cu 'excludeRoles')  | ForEach-Object { Get-Named $roleMap $_ }) -join $sep
-                    IncludeApps                               = (@(Get-PropertyValue $capp 'includeApplications') | ForEach-Object { Get-Named $spMap $_ }) -join $sep
-                    ExcludeApps                               = (@(Get-PropertyValue $capp 'excludeApplications') | ForEach-Object { Get-Named $spMap $_ }) -join $sep
+                    IncludeApps                               = (@(Get-PropertyValue $capp 'includeApplications') | ForEach-Object { Get-Named $spNamesByAppId $_ }) -join $sep
+                    ExcludeApps                               = (@(Get-PropertyValue $capp 'excludeApplications') | ForEach-Object { Get-Named $spNamesByAppId $_ }) -join $sep
                     ApplicationFilterMode                     = Get-Path $capp 'applicationFilter.mode'
                     ApplicationFilterRule                     = Get-Path $capp 'applicationFilter.rule'
                     IncludeAuthenticationContext              = (@(Get-PropertyValue $capp 'includeAuthenticationContextClassReferences') | ForEach-Object {
@@ -1686,8 +1930,8 @@ function Build-ConditionalAccessRows {
                     SignInRiskLevels                          = (@(Get-Path $p 'conditions.signInRiskLevels')) -join $sep
                     UserRiskLevels                            = (@(Get-Path $p 'conditions.userRiskLevels')) -join $sep
                     ServicePrincipalRiskLevels                = (@(Get-Path $p 'conditions.servicePrincipalRiskLevels')) -join $sep
-                    IncludeServicePrincipals                  = (@(Get-PropertyValue $ccli 'includeServicePrincipals') | ForEach-Object { Get-Named $spMap $_ }) -join $sep
-                    ExcludeServicePrincipals                  = (@(Get-PropertyValue $ccli 'excludeServicePrincipals') | ForEach-Object { Get-Named $spMap $_ }) -join $sep
+                    IncludeServicePrincipals                  = (@(Get-PropertyValue $ccli 'includeServicePrincipals') | ForEach-Object { Get-Named $spNamesById $_ }) -join $sep
+                    ExcludeServicePrincipals                  = (@(Get-PropertyValue $ccli 'excludeServicePrincipals') | ForEach-Object { Get-Named $spNamesById $_ }) -join $sep
                     ServicePrincipalFilterMode                = Get-Path $ccli 'servicePrincipalFilter.mode'
                     ServicePrincipalFilter                    = Get-Path $ccli 'servicePrincipalFilter.rule'
                     GrantControls                             = (@($grant | Sort-Object -Unique)) -join $sep
@@ -1750,8 +1994,8 @@ function Build-Tier0RoleReductionRows {
             }
             if ($gid -and $script:groupAccessPackageMap.ContainsKey($gid) -and $script:userAccessPackageMap.ContainsKey($uid)) {
                 foreach ($pk in @($script:groupAccessPackageMap[$gid] | Where-Object {
-                            $script:userAccessPackageMap[$uid] -contains $_
-                        })) { $null = $userPkgs[$uid].Add($pk) }
+                            $script:userAccessPackageMap[$uid].Contains($_)
+                        })) { $null = $userPkgs[$uid].Add($packageNames[$pk]) }
             }
         }
         foreach ($a in (& $getItems $ActiveByRoleId $rid)) {
@@ -1864,12 +2108,17 @@ function Get-RoleHolderIds {
 $script:roleAssignmentGroupMap, $script:userMembershipMap, $script:groupMemberUserMap = @{}, @{}, @{}
 $script:userOtherGroupsMap, $script:groupAccessPackageMap, $script:userAccessPackageMap = @{}, @{}, @{}
 $script:directActiveAssignments, $script:directEligibleAssignments, $script:userEnrichmentCache = @{}, @{}, @{}
-$script:bp1GroupChecked, $script:userRoleMap, $script:roleNameById = @{}, @{}, @{}
+$script:userRoleMap, $script:roleNameById = @{}, @{}
+$groupProperties = 'id,displayName,groupTypes,membershipRule,isAssignableToRole'
+$groupPimPath = '/identityGovernance/privilegedAccess/group'
+$script:groupEligibleOwners = @{}
+$script:standingGroupUsers = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 # Group-to-role split (group sheets), PIM-for-Groups eligible members, CA exclusion map, CA display-name cache
 $script:groupActiveRoleMap, $script:groupEligibleRoleMap, $script:groupPimEligibleMemberMap = @{}, @{}, @{}
 $script:userCaExclusionMap, $script:caCache = @{}, @{}
 # Caches shared by the Entra Groups and Azure Groups sheets (both ask about the same groups)
 $script:groupMemberUpnCache, $script:pimGroupPolicyCache, $script:pimGroupEnabledCache, $script:groupIsDynamicCache = @{}, @{}, @{}, @{}
+$script:groupMemberFailureCache = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 $script:prefixDiscoveredGroups = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 $script:membershipLabelGroupId = @{}
 $script:ServiceAccountPrefix = $ServiceAccountPrefix
@@ -1893,17 +2142,23 @@ $script:azurePrivilegedUserIds = [System.Collections.Generic.HashSet[string]]::n
 $script:findingRows = [System.Collections.Generic.List[object]]::new()
 $script:findingKeys = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 # === Phase 0: bulk user inventory + SKU lookup ===
+Start-AuditPhase '0 - Bulk user inventory'
 Write-Host "`nPhase 0 - Bulk user fetch + SKU name resolution" -ForegroundColor Cyan
+$upnToUserId = @{}
 $bulkUsers = Get-GraphCollection -Uri 'https://graph.microsoft.com/beta/users?$select=id,displayName,userPrincipalName,userType,companyName,accountEnabled,onPremisesSyncEnabled,signInActivity,assignedLicenses&$top=999' -Activity 'Bulk user inventory'
 foreach ($u in $bulkUsers) {
-    $id = [string](Get-PropertyValue $u 'id')
-    if ($id) { $bulkUserLookup[$id] = $u }
+    $id = [string]$u['id']
+    if ($id) {
+        $bulkUserLookup[$id] = $u
+        if ($u['userPrincipalName']) { $upnToUserId[$u.userPrincipalName] = $id }
+    }
 }
+$bulkUsers = $null
 Write-Host "Bulk users loaded: $($bulkUserLookup.Count)" -ForegroundColor Green
 $script:breakGlassIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 $breakGlassIdByUpn, $breakGlassStatus = @{}, [ordered]@{}
 foreach ($bg in $BreakGlassUpn) {
-    $bgUser = @($bulkUsers | Where-Object { [string](Get-PropertyValue $_ 'userPrincipalName') -ieq $bg }) | Select-Object -First 1
+    $bgUser = if ($upnToUserId.ContainsKey($bg)) { $bulkUserLookup[$upnToUserId[$bg]] }
     if (-not $bgUser) {
         $breakGlassStatus[$bg] = 'not found'
         Add-Finding -CheckId 'ADMIN-BREAKGLASS-MISSING' -Severity 'Medium' -Area 'Break-glass accounts' -Object $bg -Detail 'Break-glass account was not found in the tenant.' -Remediation 'Correct the -BreakGlassUpn value, or create the emergency-access account.'
@@ -1925,8 +2180,12 @@ if ($BreakGlassUpn.Count) {
         Add-Finding -CheckId 'ADMIN-BREAKGLASS-COUNT' -Severity 'Medium' -Area 'Break-glass accounts' -Object 'Break-glass accounts' -Detail "$breakGlassUsable of the 2 emergency-access accounts that CIS 1.1.2 expects exist and are enabled (-BreakGlassUpn: $($BreakGlassUpn -join ', '))." -Remediation 'Keep two cloud-only, unlicensed emergency-access accounts with Global Administrator, and pass both in -BreakGlassUpn.'
     }
 }
-$skuResp = Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/subscribedSkus?$select=skuId,skuPartNumber,servicePlans'
-foreach ($s in @((Get-PropertyValue $skuResp 'value'))) {
+$subscribedSkus = if ($ExportConditionalAccess) {
+    Invoke-WithRetry -Description 'Subscribed SKUs' -Operation { Get-MgSubscribedSku -All -ErrorAction Stop }
+} else {
+    Get-GraphCollection -Uri 'https://graph.microsoft.com/v1.0/subscribedSkus?$select=skuId,skuPartNumber,servicePlans' -Activity 'Subscribed SKUs'
+}
+foreach ($s in $subscribedSkus) {
     $sid = [string](Get-PropertyValue $s 'skuId')
     $sn = [string](Get-PropertyValue $s 'skuPartNumber')
     if ($sid -and $sn) { $skuNameMap[$sid] = $sn }
@@ -1940,22 +2199,31 @@ foreach ($s in @((Get-PropertyValue $skuResp 'value'))) {
 }
 Write-Host "Tenant SKUs loaded: $($skuNameMap.Count)" -ForegroundColor Green
 # === Phase 0B: users without MFA registration (No-MFA sheet seed) ===
+Start-AuditPhase '0B - Authentication registration'
 Write-Host "`nPhase 0B - Querying users without MFA enabled" -ForegroundColor Cyan
+$registrationMethods = @{}
+$registrationError = ''
 try {
-    $noMfa = Get-GraphCollection -Uri "https://graph.microsoft.com/beta/reports/authenticationMethods/userRegistrationDetails?`$filter=isMfaCapable eq false and userType eq 'Member'&`$select=id,userPrincipalName" -Activity 'No MFA user query'
-    foreach ($n in $noMfa) {
-        $id = [string](Get-PropertyValue $n 'id')
-        if ($id) { $null = $script:noMfaUserIds.Add($id) }
+    $registration = Get-GraphCollection -Uri 'https://graph.microsoft.com/v1.0/reports/authenticationMethods/userRegistrationDetails' -Activity 'Authentication registration'
+    foreach ($n in $registration) {
+        $id = [string]$n['id']
+        if (-not $id) { continue }
+        if ($n['userType'] -eq 'Member' -and $n['isMfaCapable'] -eq $false) { $null = $script:noMfaUserIds.Add($id) }
+        if ($null -ne $n['methodsRegistered']) { $registrationMethods[$id] = @($n.methodsRegistered) }
     }
+    $registration = $null
     Write-Host "Users without MFA (Member): $($script:noMfaUserIds.Count)" -ForegroundColor Green
 } catch {
-    Write-Warning "No MFA query failed: $($_.Exception.Message)"
+    $registrationError = $_.Exception.Message
+    Write-CollectionFailure "Authentication registration incomplete: $registrationError"
 }
 # === Phase 0C: Conditional Access auth-context class references ===
 Write-Host "`nPhase 0C - Loading authentication context class references" -ForegroundColor Cyan
 $authContextMap = @{}
 try {
-    $resp = Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/identity/conditionalAccess/authenticationContextClassReferences'
+    $resp = Invoke-WithRetry -Description 'Authentication contexts' -Operation {
+        Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/identity/conditionalAccess/authenticationContextClassReferences'
+    }
     foreach ($a in @((Get-PropertyValue $resp 'value'))) {
         $id = [string](Get-PropertyValue $a 'id')
         $nm = [string](Get-PropertyValue $a 'displayName')
@@ -1966,6 +2234,7 @@ try {
     Write-Warning "Auth context lookup failed: $($_.Exception.Message)"
 }
 # === Phase 1: role defs + policies + active/eligible PIM assignments ===
+Start-AuditPhase '1 - Role configuration'
 Write-Host "`nPhase 1 - PIM role configuration + BP1" -ForegroundColor Cyan
 $roles = @(Invoke-WithRetry -Description 'Role definitions'             -Operation {
         Get-MgRoleManagementDirectoryRoleDefinition -All -ErrorAction Stop
@@ -2025,6 +2294,14 @@ Add-DirectUserAssignments -Assignments $active   -Target $script:directActiveAss
 Add-DirectUserAssignments -Assignments $eligible -Target $script:directEligibleAssignments
 Write-Host "Direct active subjects: $($script:directActiveAssignments.Count); eligible: $($script:directEligibleAssignments.Count)" -ForegroundColor Green
 $eligibleUpnByRole = Build-UpnByRoleMap -AssignmentMap $script:directEligibleAssignments
+$roleGroupIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($assignment in @($active) + @($eligible)) {
+    if ((Get-PrincipalType $assignment) -eq 'group') {
+        $id = Get-PrincipalId $assignment
+        if ($id) { $null = $roleGroupIds.Add($id) }
+    }
+}
+Read-GroupPim -GroupIds @($roleGroupIds)
 # --- Report/issue column headers (LastSignIn header derives from InactiveDaysThreshold) ---
 $ColOnPremSync = 'onprem sync enabled - (PIM accounts should be cloud native)'
 $ColAccountEnabled = 'Account Enabled - (disabled accounts should be offboarded)'
@@ -2107,11 +2384,7 @@ $report = foreach ($role in $roles) {
             } else {
                 Add-UniqueMapValue -Map $script:groupEligibleRoleMap -Key $gid -Value $role.DisplayName
             }
-            if (-not $script:bp1GroupChecked.ContainsKey($gid)) {
-                Write-Host "    Checking PIM-enabled group: $gname" -ForegroundColor DarkGray
-                $script:bp1GroupChecked[$gid] = Test-GroupHasPimForGroups -GroupId $gid
-            }
-            if ($pair.IsActive -and -not $script:bp1GroupChecked[$gid]) {
+            if ($pair.IsActive -and $script:pimGroupEnabledCache[$gid] -eq $false) {
                 $window = Get-EntraAssignmentWindow $a
                 $msg = "group:$gname has an ACTIVE ($window) assignment to this PIM role but PIM for Groups is not enabled on it (use pim for groups)."
                 $null = $bp1.Add($msg)
@@ -2188,10 +2461,11 @@ $groupTargets = @($script:roleAssignmentGroupMap.Values | Sort-Object GroupName,
 Write-Host "Roles: $totalRolesReturned; role-assigned groups: $($groupTargets.Count)" -ForegroundColor Green
 # === Phase 1C: expand discovery to groups matching -NamingPrefix (these also land on the Entra Groups sheet) ===
 if ($NamingPrefix) {
+    Start-AuditPhase '1C - Prefix discovery'
     Write-Host "`nPhase 1C - Discover groups by naming prefix: '$NamingPrefix'" -ForegroundColor Cyan
     $esc = $NamingPrefix -replace "'", "''"
     $pg = @(Invoke-WithRetry -Description "Groups by prefix '$NamingPrefix'" -Operation {
-            Get-MgGroup -Filter "startsWith(displayName, '$esc')" -All -ErrorAction Stop
+            Get-MgGroup -Filter "startsWith(displayName, '$esc')" -Property $groupProperties -PageSize 999 -All -ErrorAction Stop
         })
     $pgTotal = $pg.Count
     Write-Host "Groups matching '$NamingPrefix': $pgTotal" -ForegroundColor Green
@@ -2202,6 +2476,7 @@ if ($NamingPrefix) {
         $gname = Coalesce (Get-PropertyValue $g 'DisplayName') $gid
         Write-Progress -Id 11 -Activity "Phase 1C - Discover groups by naming prefix '$NamingPrefix'" -Status "[$($pgi+1)/$pgTotal] $gname" -PercentComplete ([int](($pgi + 1) / [Math]::Max($pgTotal, 1) * 100))
         $null = $script:prefixDiscoveredGroups.Add($gid)
+        Set-GroupDetail $g
         if (-not $script:roleAssignmentGroupMap.ContainsKey($gid)) {
             $script:roleAssignmentGroupMap[$gid] = [PSCustomObject]@{
                 GroupId   = $gid
@@ -2216,110 +2491,87 @@ if ($NamingPrefix) {
     Write-Host "Prefix groups added: $totalPrefixGroupsAdded; total: $($groupTargets.Count)" -ForegroundColor Green
 }
 # === Phase 1D: access package to group mapping ===
+Start-AuditPhase '1D - Access packages'
 Write-Host "`nPhase 1D - Access package lookup for group labeling" -ForegroundColor Cyan
 try {
     $aps = @(Invoke-WithRetry -Description 'Access package assignments' -Operation {
             Get-MgEntitlementManagementAssignment -Filter "state eq 'Delivered'" -ExpandProperty 'target', 'accessPackage' -All -ErrorAction Stop
         })
+    $packageNames = @{}
     foreach ($a in $aps) {
         $t = Get-PropertyValue $a 'target'
         $ap = Get-PropertyValue $a 'accessPackage'
         $tid = Coalesce (Get-PropertyValue $t 'objectId') (Get-PropertyValue $t 'id')
         $apn = [string](Get-PropertyValue $ap 'displayName')
-        if ($tid -and $apn) { Add-UniqueMapValue -Map $script:userAccessPackageMap -Key $tid -Value $apn }
-    }
-    $packages = @(Invoke-WithRetry -Description 'Access packages' -Operation {
-            Get-MgEntitlementManagementAccessPackage -All -ErrorAction Stop
-        })
-    $pkgTotal = $packages.Count
-    for ($pki = 0; $pki -lt $pkgTotal; $pki++) {
-        $apPkg = $packages[$pki]
-        try {
-            & {
-                $apPkgId = [string](Get-PropertyValue $apPkg 'id')
-                $apPkgName = [string](Get-PropertyValue $apPkg 'displayName')
-                if (-not $apPkgId -or -not $apPkgName) { return }
-                Write-Progress -Id 14 -Activity 'Phase 1D - Access package lookup' -Status "[$($pki+1)/$pkgTotal] $apPkgName" -PercentComplete ([int](($pki + 1) / [Math]::Max($pkgTotal, 1) * 100))
-                $apDetail = Invoke-WithRetry -Description "Access package detail '$apPkgName'" -Operation {
-                    Get-MgEntitlementManagementAccessPackage -AccessPackageId $apPkgId -ExpandProperty "resourceRoleScopes(`$expand=role,scope)" -ErrorAction Stop
-                }
-                foreach ($rs in @(Get-PropertyValue $apDetail 'resourceRoleScopes')) {
-                    $apRoleItem = Get-PropertyValue $rs 'role'
-                    $apScopeItem = Get-PropertyValue $rs 'scope'
-                    $apResource = Get-PropertyValue $apRoleItem 'resource'
-                    $apOrigins = @(
-                        [string](Get-PropertyValue $apRoleItem 'originSystem'),
-                        [string](Get-PropertyValue $apScopeItem 'originSystem'),
-                        [string](Get-PropertyValue $apResource 'originSystem')
-                    )
-                    $apGroupId = Coalesce (Get-PropertyValue $apScopeItem 'originId') (Get-PropertyValue $apResource 'originId')
-                    if ($apOrigins -contains 'AadGroup' -and $apGroupId) {
-                        Add-UniqueMapValue -Map $script:groupAccessPackageMap -Key $apGroupId -Value $apPkgName
-                    }
-                }
-            }
-        } catch {
-            $skipName = try { [string](Get-PropertyValue $apPkg 'displayName') } catch { '(unknown)' }
-            Write-Warning "Phase 1D - skipped access package '$skipName': $($_.Exception.Message)"
+        $apId = [string](Coalesce (Get-PropertyValue $ap 'id') (Get-PropertyValue $a 'accessPackageId'))
+        if ($tid -and $apn -and $apId) {
+            $packageNames[$apId] = $apn
+            Add-UniqueMapValue -Map $script:userAccessPackageMap -Key $tid -Value $apId
         }
     }
-    Write-Progress -Id 14 -Activity 'Phase 1D - Access package lookup' -Completed
+    $aps = $null
+    $packageRequests = @(foreach ($apId in $packageNames.Keys) {
+            @{ Key = $apId; Url = "/identityGovernance/entitlementManagement/accessPackages/${apId}?`$expand=resourceRoleScopes(`$expand=role,scope)" }
+        })
+    $packageDetails = Get-GraphBatchResponseMap $packageRequests v1.0 'Delivered access packages'
+    foreach ($apId in $packageDetails.Keys) {
+        $detail = $packageDetails[$apId]
+        if ($detail.status -ne 200) { continue }
+        foreach ($rs in $detail.body.resourceRoleScopes) {
+            $role = Get-PropertyValue $rs 'role'
+            $scope = Get-PropertyValue $rs 'scope'
+            $resource = Get-PropertyValue $role 'resource'
+            $origins = foreach ($item in $role, $scope, $resource) { Get-PropertyValue $item 'originSystem' }
+            $groupId = Coalesce (Get-PropertyValue $scope 'originId') (Get-PropertyValue $resource 'originId')
+            if ($origins -contains 'AadGroup' -and $groupId) {
+                Add-UniqueMapValue -Map $script:groupAccessPackageMap -Key $groupId -Value $apId
+            }
+        }
+    }
+    $packageDetails = $null
     Write-Host "Users with access packages: $($script:userAccessPackageMap.Count); groups linked: $($script:groupAccessPackageMap.Count)" -ForegroundColor Green
-} catch { Write-Warning "Access package lookup failed: $($_.Exception.Message)" }
+} catch { Write-CollectionFailure "Access package lookup failed: $($_.Exception.Message)" }
 # === Phase 2: transitive group membership enumeration (+ PIM-for-Groups eligible members) ===
+Start-AuditPhase '2 - Group membership'
 Write-Host "`nPhase 2 - Group membership enumeration" -ForegroundColor Cyan
 if (-not $groupTargets.Count) { Write-Warning 'No group principals discovered. Membership phase skipped.' }
 else {
     $gtTotal = $groupTargets.Count
     $totalUserHits = 0
-    for ($i = 0; $i -lt $gtTotal; $i++) {
-        $gt = $groupTargets[$i]
-        Write-Progress -Id 20 -Activity 'Phase 2 - Group membership enumeration' -Status "[$($i+1)/$gtTotal] $($gt.GroupName)" -PercentComplete ([int](($i + 1) / [Math]::Max($gtTotal, 1) * 100))
-        try {
-            $members = @(Invoke-WithRetry -Description "Transitive members '$($gt.GroupName)'" -Operation {
-                    Get-MgGroupTransitiveMember -GroupId $gt.GroupId -All -ErrorAction Stop
-                })
-            $count = 0
-            foreach ($m in $members) {
-                $memberType = Get-NestedProp $m 'AdditionalProperties' '@odata.type'
-                if ($memberType -eq '#microsoft.graph.servicePrincipal') {
-                    Add-UniqueMapValue -Map $script:groupSpMemberMap -Key ([string]$gt.GroupId) -Value ([string](Get-PropertyValue $m 'Id'))
-                    continue
-                }
-                if ($memberType -ne '#microsoft.graph.user') { continue }
-                $mid = [string](Get-PropertyValue $m 'Id')
-                if (-not $mid) { continue }
-                $count++
-                Add-UniqueMapValue -Map $script:groupMemberUserMap -Key ([string]$gt.GroupId) -Value $mid
-                if (-not $script:userMembershipMap.ContainsKey($mid)) {
-                    $script:userMembershipMap[$mid] = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-                }
-                $null = $script:userMembershipMap[$mid].Add((Get-GroupMembershipLabel -UserId $mid -GroupTarget $gt))
-                foreach ($rn in $gt.Roles) { Add-UniqueMapValue -Map $script:userRoleMap -Key $mid -Value $rn }
-            }
+    $groupClock = [Diagnostics.Stopwatch]::StartNew()
+    for ($i = 0; $i -lt $gtTotal; $i += $BatchSize) {
+        $end = [math]::Min($gtTotal, $i + $BatchSize)
+        $targets = $groupTargets[$i..($end - 1)]
+        $eta = if ($i) { [int]($groupClock.Elapsed.TotalSeconds / $i * ($gtTotal - $i)) } else { -1 }
+        Write-Progress -Id 20 -Activity 'Phase 2 - Group membership enumeration' -Status "[$i/$gtTotal] groups completed; $totalUserHits memberships" -PercentComplete ($i / $gtTotal * 100) -SecondsRemaining $eta
+        Read-GroupMembers -GroupIds $targets.GroupId
+        Read-GroupPim -GroupIds $targets.GroupId
+        foreach ($gt in $targets) {
+            if ($script:phase) { $groupStart = $groupClock.ElapsedMilliseconds }
             $gtId = [string]$gt.GroupId
-            if (-not $script:bp1GroupChecked.ContainsKey($gtId)) {
-                $script:bp1GroupChecked[$gtId] = Test-GroupHasPimForGroups -GroupId $gtId
+            $members = $script:groupMemberUserMap[$gtId]
+            if ($null -ne $members) {
+                $totalUserHits += $members.Count
+                if ($script:groupActiveRoleMap.ContainsKey($gtId)) { $script:standingGroupUsers.UnionWith($members) }
             }
-            if ($script:bp1GroupChecked[$gtId]) {
-                foreach ($peid in (Get-GroupPimEligibleMemberIds -GroupId $gtId)) {
-                    Add-UniqueMapValue -Map $script:groupPimEligibleMemberMap -Key $gtId -Value $peid
-                    if (-not $script:userMembershipMap.ContainsKey($peid)) {
-                        $script:userMembershipMap[$peid] = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $hasPackage = $script:groupAccessPackageMap.ContainsKey($gtId)
+            $script:membershipLabelGroupId[$gt.GroupName] = $gtId
+            foreach ($source in $members, $script:groupPimEligibleMemberMap[$gtId]) {
+                foreach ($mid in $source) {
+                    if (-not $script:userMembershipMap.ContainsKey($mid)) {
+                        $script:userMembershipMap[$mid] = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
                     }
-                    $null = $script:userMembershipMap[$peid].Add((Get-GroupMembershipLabel -UserId $peid -GroupTarget $gt))
-                    foreach ($rn in $gt.Roles) {
-                        Add-UniqueMapValue -Map $script:userRoleMap -Key $peid -Value $rn
-                    }
+                    $label = if ($hasPackage) { Get-GroupMembershipLabel -UserId $mid -GroupTarget $gt } else { $gt.GroupName }
+                    $null = $script:userMembershipMap[$mid].Add($label)
+                    foreach ($rn in $gt.Roles) { Add-UniqueMapValue -Map $script:userRoleMap -Key $mid -Value $rn }
                 }
             }
-            $totalUserHits += $count
-            Start-Sleep -Milliseconds $InterGroupRequestDelayMs
-        } catch {
-            $fe = "$($gt.GroupName) [$($gt.GroupId)]"
-            Write-Warning "Failed group '$fe': $($_.Exception.Message)"
-            $null = $groupFailures.Add($fe)
+            if ($script:phase -and $groupClock.ElapsedMilliseconds - $groupStart -gt $script:phase.GroupMs) {
+                $script:phase.GroupMs = $groupClock.ElapsedMilliseconds - $groupStart
+                $script:phase.Group = $gtId
+            }
         }
+        if ($PerformanceDiagnostics) { Write-Host "  $end/$gtTotal groups, $totalUserHits user memberships; elapsed $($groupClock.Elapsed.ToString('hh\:mm\:ss'))" -ForegroundColor DarkGray }
     }
     Write-Progress -Id 20 -Activity 'Phase 2 - Group membership enumeration' -Completed
     Write-Host "Phase 2 complete: $gtTotal groups processed, $totalUserHits user membership hits." -ForegroundColor Green
@@ -2330,7 +2582,8 @@ else {
 function Add-AzureAccess {
     param(
         [Parameter(Mandatory)]$Item,
-        [Parameter(Mandatory)][ValidateSet('Permanent', 'Eligible', 'Active')][string]$Kind
+        [Parameter(Mandatory)][ValidateSet('Permanent', 'Eligible', 'Active')][string]$Kind,
+        [switch]$Resolved
     )
     $props = Get-PropertyValue $Item 'properties'
     if (-not $props) { return }
@@ -2338,18 +2591,18 @@ function Add-AzureAccess {
     if (-not $id) { return }
     if ($Kind -eq 'Active' -and ([string](Get-PropertyValue $props 'assignmentType')) -ieq 'Assigned' -and -not (Get-PropertyValue $props 'endDateTime')) { return }
     $assignmentId = [string](Get-PropertyValue $Item 'id')
-    if ($assignmentId -and -not $script:azureSeenAssignmentIds.Add("${Kind}|$assignmentId")) { return }  # the same assignment is returned again when a parent scope is queried
+    if (-not $Resolved -and $assignmentId -and -not $script:azureSeenAssignmentIds.Add("${Kind}|$assignmentId")) { return }  # the same assignment is returned again when a parent scope is queried
     $ptype = [string](Get-PropertyValue $props 'principalType')
-    if (-not $ptype) {
-        if ($script:azurePrincipalTypeCache.ContainsKey($id)) {
-            $ptype = $script:azurePrincipalTypeCache[$id]
-        } else {
-            try {
-                $obj = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/directoryObjects/$id"
-                $ptype = [string](Get-PropertyValue $obj '@odata.type')
-            } catch { $ptype = '' }
-            $script:azurePrincipalTypeCache[$id] = $ptype
+    if ($ptype) { $script:azurePrincipalTypeCache[$id] = $ptype }
+    elseif ($bulkUserLookup.ContainsKey($id)) { $ptype = 'user' }
+    elseif ($script:groupDetailCache.ContainsKey($id)) { $ptype = 'group' }
+    elseif ($script:azurePrincipalTypeCache.ContainsKey($id)) { $ptype = $script:azurePrincipalTypeCache[$id] }
+    else {
+        if (-not $script:pendingAzure.ContainsKey($id)) {
+            $script:pendingAzure[$id] = [Collections.Generic.List[object]]::new()
         }
+        $script:pendingAzure[$id].Add(@{ Item = $Item; Kind = $Kind })
+        return
     }
     $target = if ($ptype -match '(?i)group') { $azureGroupAccessMap } elseif ($ptype -match '(?i)user') { $azureUserAccessMap } elseif ($ptype -match '(?i)serviceprincipal') { $azureSpAccessMap } else { return }
     if (-not $target.ContainsKey($id)) {
@@ -2370,6 +2623,24 @@ function Add-AzureAccess {
     if ($Kind -eq 'Active' -and ([string](Get-PropertyValue $props 'assignmentType')) -ieq 'Activated') { $null = $target[$id].Activated.Add($pair) }
     $null = $target[$id].Scopes.Add($scope)
     if ($AzurePrivilegedRoleArray -contains $role) { $null = $target[$id].Privileged.Add($pair) }
+}
+function Resolve-AzurePrincipals {
+    $missing = @($script:pendingAzure.Keys | Where-Object { -not $script:azurePrincipalTypeCache.ContainsKey($_) })
+    for ($i = 0; $i -lt $missing.Count; $i += 1000) {
+        $body = @{ ids = @($missing[$i..([math]::Min($i + 1000, $missing.Count) - 1)]) } | ConvertTo-Json -Compress
+        $objects = Invoke-WithRetry -Description 'Azure principal types' -Operation {
+            Invoke-MgGraphRequest -Method POST -Uri 'https://graph.microsoft.com/v1.0/directoryObjects/getByIds' -Body $body -ContentType 'application/json' -ErrorAction Stop
+        }
+        foreach ($obj in $objects.value) { $script:azurePrincipalTypeCache[$obj.id] = $obj['@odata.type'] }
+    }
+    foreach ($id in $script:pendingAzure.Keys) {
+        if (-not $script:azurePrincipalTypeCache[$id]) {
+            Write-CollectionFailure "Azure principal $id could not be resolved."
+            continue
+        }
+        foreach ($entry in $script:pendingAzure[$id]) { Add-AzureAccess @entry -Resolved }
+    }
+    $script:pendingAzure.Clear()
 }
 # Pairs are 'role @ scope' with an optional ' [assignment path]' suffix.
 function Test-AzureTier0Pair {
@@ -2404,12 +2675,18 @@ function Get-AzureRolePolicyRow {
     $policyId = [string](Get-PropertyValue $props 'policyId')
     if (-not $rules.Count -and $policyId) {
         try {
-            $pol = Invoke-RestMethod -Method GET -Uri "https://management.azure.com${policyId}?api-version=2020-10-01" -Headers @{ Authorization = "Bearer $(Get-ArmToken)" } -ErrorAction Stop
-            $pp = Get-PropertyValue $pol 'properties'
-            $rules = @(Get-PropertyValue $pp 'effectiveRules' | Where-Object { $_ })
-            if (-not $rules.Count) { $rules = @(Get-PropertyValue $pp 'rules' | Where-Object { $_ }) }
+            if (-not $script:azurePolicyRules.ContainsKey($policyId)) {
+                $pol = Invoke-WithRetry -Description 'Azure role policy rules' -Service ARM -Operation {
+                    Invoke-RestMethod -Method GET -Uri "https://management.azure.com${policyId}?api-version=2020-10-01" -Headers @{ Authorization = "Bearer $(Get-ArmToken)" } -ErrorAction Stop
+                }
+                $pp = Get-PropertyValue $pol 'properties'
+                $rules = @(Get-PropertyValue $pp 'effectiveRules' | Where-Object { $_ })
+                if (-not $rules.Count) { $rules = @(Get-PropertyValue $pp 'rules' | Where-Object { $_ }) }
+                $script:azurePolicyRules[$policyId] = $rules
+            }
+            $rules = $script:azurePolicyRules[$policyId]
         } catch {
-            Write-Warning "Azure role policy lookup failed for $RoleName at ${Scope}: $($_.Exception.Message)"
+            Write-CollectionFailure "Azure role policy lookup failed for $RoleName at ${Scope}: $($_.Exception.Message)"
         }
     }
     $wrapped = @($rules | ForEach-Object { [PSCustomObject]@{ Id = [string](Get-PropertyValue $_ 'id'); AdditionalProperties = $_ } })
@@ -2496,9 +2773,12 @@ function Add-UserAzureAccess {
         }
     }
 }
+Start-AuditPhase '2A - Azure RBAC and PIM'
 Write-Host "`nPhase 2A - Azure RBAC/PIM sweep (groups + users)" -ForegroundColor Cyan
 $script:azureSeenAssignmentIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 $script:azurePrincipalTypeCache = @{}
+$script:pendingAzure, $script:azurePolicyRules = @{}, @{}
+$haveBuiltInRoles = $false
 $azurePolicyRows = [System.Collections.Generic.List[object]]::new()
 $rootScopeStatus = 'not checked (Azure sweep did not run)'
 try {
@@ -2535,12 +2815,17 @@ try {
         Write-Progress -Id 30 -Activity 'Azure RBAC/PIM sweep' -Status "[$($si+1)/$scopeTotal] $scope" -PercentComplete ([int](($si + 1) / [Math]::Max($scopeTotal, 1) * 100))
         Write-Host "  Scope: $scope" -ForegroundColor DarkGray
         try {
-            foreach ($definition in @(Get-AzRoleDefinition -Scope $scope -ErrorAction Stop)) {
+            $definitions = @(Invoke-WithRetry -Service ARM -Description 'Azure role definitions' -Operation {
+                    if ($haveBuiltInRoles) { Get-AzRoleDefinition -Scope $scope -Custom -ErrorAction Stop }
+                    else { Get-AzRoleDefinition -Scope $scope -ErrorAction Stop }
+                })
+            foreach ($definition in $definitions) {
                 $defId = [string](Get-PropertyValue $definition 'Id')
                 if ($defId) { $azureRoleNameById[$defId] = [string](Get-PropertyValue $definition 'Name') }
             }
+            if ($definitions.Count) { $haveBuiltInRoles = $true }
         } catch {
-            Write-Warning "Role definition lookup failed at ${scope}: $($_.Exception.Message)"
+            Write-CollectionFailure "Role definition lookup failed at ${scope}: $($_.Exception.Message)"
         }
         foreach ($item in @(Get-AzRestCollection -Uri "https://management.azure.com$scope/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01" -Activity "Permanent role assignments $scope" -Quiet)) {
             Add-AzureAccess -Item $item -Kind 'Permanent'
@@ -2562,7 +2847,9 @@ try {
     Write-Progress -Id 30 -Activity 'Azure RBAC/PIM sweep' -Completed
     # Root scope (/) is readable only with elevated access; elevation grants User Access Administrator there.
     try {
-        $rootResp = Invoke-RestMethod -Method GET -Uri 'https://management.azure.com/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter=atScope()' -Headers @{ Authorization = "Bearer $(Get-ArmToken)" } -ErrorAction Stop
+        $rootResp = Invoke-WithRetry -Service ARM -Description 'Root role assignments' -Operation {
+            Invoke-RestMethod -Method GET -Uri 'https://management.azure.com/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter=atScope()' -Headers @{ Authorization = "Bearer $(Get-ArmToken)" } -ErrorAction Stop
+        }
         $rootUaa = 0
         foreach ($item in @(Get-PropertyValue $rootResp 'value' | Where-Object { $_ })) {
             $props = Get-PropertyValue $item 'properties'
@@ -2581,14 +2868,17 @@ try {
         $msg = "$($_.Exception.Message) $(if ($_.ErrorDetails) { $_.ErrorDetails.Message })"
         $rootScopeStatus = if ($msg -match '403|Forbidden|AuthorizationFailed') { 'not readable (requires elevated access)' } else { "not readable: $($_.Exception.Message)" }
     }
+    Resolve-AzurePrincipals
     Write-Host "Root scope (/): $rootScopeStatus" -ForegroundColor DarkGray
     Write-Host "Azure role policy rows: $($azurePolicyRows.Count)" -ForegroundColor Green
     Write-Host "Azure principals with access: $($azureGroupAccessMap.Count) group(s), $($azureUserAccessMap.Count) user(s) and $($azureSpAccessMap.Count) service principal(s) assigned directly" -ForegroundColor Green
 } catch {
     $azureSweepError = [string]$_.Exception.Message
-    Write-Warning "Azure RBAC/PIM sweep failed: $azureSweepError"
+    Write-CollectionFailure "Azure RBAC/PIM sweep failed: $azureSweepError"
 }
 $azureKindLabel = @{ Permanent = 'permanent'; Active = 'PIM active'; Eligible = 'PIM eligible' }
+Read-GroupMembers -GroupIds @($azureGroupAccessMap.Keys)
+Read-GroupPim -GroupIds @($azureGroupAccessMap.Keys)
 foreach ($gid in @($azureGroupAccessMap.Keys)) {
     $a = $azureGroupAccessMap[$gid]
     $gname = (Get-GroupDetail -GroupId $gid).Name
@@ -2597,21 +2887,10 @@ foreach ($gid in @($azureGroupAccessMap.Keys)) {
         Active    = @($a.Active | Sort-Object -Unique)
         Eligible  = @($a.Eligible | Sort-Object -Unique)
     }
-    $memberIds = @()
-    try {
-        $memberIds = @(Invoke-WithRetry -Description "Transitive members (Azure) '$gname'" -Operation {
-                Get-MgGroupTransitiveMember -GroupId $gid -All -ErrorAction Stop
-            } | Where-Object {
-                (Get-NestedProp $_ 'AdditionalProperties' '@odata.type') -eq '#microsoft.graph.user'
-            } | ForEach-Object { [string](Get-PropertyValue $_ 'Id') })
-    } catch {
-        Write-Warning "Azure group member lookup failed for ${gname}: $($_.Exception.Message)"
-    }
-    $pimEligibleIds = @(if (Test-GroupHasPimForGroups -GroupId $gid) {
-            Get-GroupPimEligibleMemberIds -GroupId $gid
-        })
+    $memberIds = @(if ($script:groupMemberUserMap.ContainsKey($gid)) { $script:groupMemberUserMap[$gid] })
+    $pimEligibleIds = @(Get-GroupPimEligibleMemberIds -GroupId $gid)
     $tier0Standing = @(Get-AzureStandingPairs -Access $a | Where-Object { Test-AzureTier0Pair $_ })
-    if ($tier0Standing.Count -and $memberIds.Count -and -not (Test-GroupHasPimForGroups -GroupId $gid)) {
+    if ($tier0Standing.Count -and $memberIds.Count -and $script:pimGroupEnabledCache[$gid] -eq $false) {
         Add-Finding -CheckId 'AZ-TIER0-STANDING' -Severity 'Critical' -Area 'Azure RBAC' -Object $gname -Detail "Group without PIM for Groups gives $($memberIds.Count) member(s) standing Azure Tier 0 access: $($tier0Standing -join '; ')." -Remediation 'Make the assignment eligible (PIM for Azure resources), or enable PIM for Groups and make members eligible.'
     }
     foreach ($k in $byKind.Keys) {
@@ -2654,9 +2933,12 @@ foreach ($id in $script:noMfaUserIds) {
     }
 }
 Write-Host "No MFA injected: $noMfaInjected (already-in-pipeline: $($script:noMfaUserIds.Count - $noMfaInjected))" -ForegroundColor Green
-$allUserIds = @($script:userMembershipMap.Keys | Sort-Object)
-$uniqueUserCount = $allUserIds.Count
-Write-Host "Unique users for enrichment: $uniqueUserCount" -ForegroundColor Green
+# Prefix-only users remain in group membership. Only account worksheets consume manager and other-group details.
+$uniqueUserCount = $script:userMembershipMap.Count
+$allUserIds = @($script:userMembershipMap.Keys | Where-Object {
+        $script:userRoleMap.ContainsKey($_) -or $script:azurePrivilegedUserIds.Contains($_) -or $script:noMfaUserIds.Contains($_)
+    } | Sort-Object)
+Write-Host "Unique users for enrichment: $($allUserIds.Count) of $uniqueUserCount" -ForegroundColor Green
 # --- Workload identities (Phase 2C) ---
 # Entra role assignments of service principals (and other non-user principals, such as agent identities), direct or through a role-assignable
 # group: service principal ID -> list of { Role, Tier, Kind, Window, Path }.
@@ -2861,23 +3143,83 @@ function Get-WorkloadIdentityRow {
     }
 }
 # === Phase 2C: workload identities (service principals with Entra roles, privileged Azure roles or listed Graph application permissions) ===
+function Add-SpName {
+    param($Principal)
+    if ($Principal.Id -and $Principal.DisplayName) { $spNamesById[$Principal.Id] = $Principal.DisplayName }
+    if ($Principal.AppId -and $Principal.DisplayName) { $spNamesByAppId[$Principal.AppId] = $Principal.DisplayName }
+}
+function Get-SpByKeys {
+    param([string[]]$Keys, [ValidateSet('id','appId')][string]$Field, [string]$Properties)
+    # Graph limits the number of expressions in an 'in' filter.
+    for ($i = 0; $i -lt $Keys.Count; $i += 15) {
+        $slice = $Keys[$i..([math]::Min($i + 15, $Keys.Count) - 1)]
+        $filter = [uri]::EscapeDataString("$Field in ('$($slice -join "','")')")
+        Get-GraphCollection -Uri "https://graph.microsoft.com/v1.0/servicePrincipals?`$filter=$filter&`$select=$Properties&`$top=100" -Activity "Service principals by $Field" -Quiet
+    }
+}
+function Read-WorkloadInventory {
+    param([Collections.Generic.HashSet[string]]$WorkloadIds)
+    $properties = 'id,appId,displayName,servicePrincipalType,appOwnerOrganizationId,keyCredentials,passwordCredentials'
+    $base = "https://graph.microsoft.com/v1.0/servicePrincipals?`$select=$properties&`$top=100"
+    $bulk = $false
+    if ($WorkloadIds.Count -ge 150) {
+        $counts = Invoke-WithRetry -Description 'Service principal count' -Operation {
+            Invoke-MgGraphRequest -Method GET -Uri 'https://graph.microsoft.com/v1.0/servicePrincipals?$select=id&$count=true&$top=1' -Headers @{ ConsistencyLevel = 'eventual' } -ErrorAction Stop
+        }
+        $total = [int]$counts['@odata.count']
+        $bulk = $total -gt 0 -and [math]::Ceiling($WorkloadIds.Count / 15) -ge [math]::Ceiling($total / 100)
+    }
+    # First-party credentials are checked tenant-wide, not just on privileged workloads.
+    $queries = if ($bulk) { $base } else {
+        foreach ($orgId in $MicrosoftTenantIds) { "$base&`$filter=appOwnerOrganizationId eq $orgId&`$count=true" }
+    }
+    foreach ($query in $queries) {
+        $headers = if ($bulk) { @{} } else { @{ ConsistencyLevel = 'eventual' } }
+        Get-GraphCollection -Uri $query -Activity 'Workload credentials' -Stream -Headers $headers | ForEach-Object {
+            if ($WorkloadIds.Contains($_.id) -or $MicrosoftTenantIds -contains $_['appOwnerOrganizationId']) {
+                $spById[$_.id] = $_
+            }
+        }
+    }
+    if (-not $bulk) {
+        $remaining = @($WorkloadIds | Where-Object { -not $spById.ContainsKey($_) })
+        Get-SpByKeys -Keys $remaining -Field id -Properties $properties | ForEach-Object { $spById[$_.id] = $_ }
+    }
+    foreach ($sp in $spById.Values) { Add-SpName $sp }
+}
+function Read-CaSpNames {
+    param([object[]]$Policies)
+    $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $apps = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $Policies) {
+        foreach ($side in 'include','exclude') {
+            foreach ($id in (Get-Path $p "conditions.applications.${side}Applications")) {
+                if ($id -as [guid] -and -not $spNamesByAppId.ContainsKey($id)) { $null = $apps.Add($id) }
+            }
+            foreach ($id in (Get-Path $p "conditions.clientApplications.${side}ServicePrincipals")) {
+                if ($id -as [guid] -and -not $spNamesById.ContainsKey($id)) { $null = $ids.Add($id) }
+            }
+        }
+    }
+    Get-SpByKeys @($ids) id 'id,appId,displayName' | ForEach-Object { Add-SpName $_ }
+    Get-SpByKeys @($apps) appId 'id,appId,displayName' | ForEach-Object { Add-SpName $_ }
+}
+Start-AuditPhase '2C - Workload identities'
 Write-Host "`nPhase 2C - Workload identities" -ForegroundColor Cyan
 $workloadRows = [System.Collections.Generic.List[object]]::new()
 $workloadError = ''
+$spNamesById, $spNamesByAppId, $spById = @{}, @{}, @{}
 try {
-    $spById = @{}
-    foreach ($sp in @(Get-GraphCollection -Uri 'https://graph.microsoft.com/v1.0/servicePrincipals?$select=id,appId,displayName,servicePrincipalType,appOwnerOrganizationId,keyCredentials,passwordCredentials&$top=999' -Activity 'Service principals')) {
-        $spId = [string](Get-PropertyValue $sp 'id')
-        if ($spId) { $spById[$spId] = $sp }
-    }
     $spEntraRoles = Get-WorkloadEntraRoles -Active $active -Eligible $eligible
-    $graphSp = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals(appId='$GraphAppId')?`$select=id,appRoles"
+    $graphSp = Invoke-WithRetry -Description 'Graph application roles' -Operation {
+        Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/servicePrincipals(appId='$GraphAppId')?`$select=id,appRoles"
+    }
     $graphRoleById = @{}
     foreach ($appRole in @(Get-PropertyValue $graphSp 'appRoles')) {
         $graphRoleById[[string](Get-PropertyValue $appRole 'id')] = [string](Get-PropertyValue $appRole 'value')
     }
     $spGraphPermissions = @{}
-    foreach ($grant in @(Get-GraphCollection -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$([string](Get-PropertyValue $graphSp 'id'))/appRoleAssignedTo" -Activity 'Graph application permissions')) {
+    foreach ($grant in @(Get-GraphCollection -Uri "https://graph.microsoft.com/v1.0/servicePrincipals/$($graphSp.id)/appRoleAssignedTo?`$select=principalType,principalId,appRoleId" -Activity 'Graph application permissions')) {
         if (([string](Get-PropertyValue $grant 'principalType')) -ne 'ServicePrincipal') { continue }
         $permission = $graphRoleById[[string](Get-PropertyValue $grant 'appRoleId')]
         if ($permission) { Add-UniqueMapValue -Map $spGraphPermissions -Key ([string](Get-PropertyValue $grant 'principalId')) -Value $permission }
@@ -2890,11 +3232,13 @@ try {
     foreach ($spId in @($spGraphPermissions.Keys)) {
         if (@($spGraphPermissions[$spId] | Where-Object { $listedPermissions -contains $_ }).Count) { $null = $workloadIds.Add($spId) }
     }
+    Read-WorkloadInventory $workloadIds
     # Owners of every listed service principal, and the app registration (credentials, owners) when the app belongs to this tenant.
     $workloadRequests = @(foreach ($spId in $workloadIds) {
             [pscustomobject]@{ Key = "spowners-$spId"; Url = "/servicePrincipals/$spId/owners?`$select=id,displayName,userPrincipalName" }
             $sp = if ($spById.ContainsKey($spId)) { $spById[$spId] } else { $null }
-            if ($sp -and ([string](Get-PropertyValue $sp 'appOwnerOrganizationId')) -eq $ReportTenantId) {
+            if (-not $sp) { Write-CollectionFailure "Service principal $spId not returned; workload details incomplete." }
+            if ($sp -and $sp['servicePrincipalType'] -ne 'ManagedIdentity' -and ([string](Get-PropertyValue $sp 'appOwnerOrganizationId')) -eq $ReportTenantId) {
                 $appId = [string](Get-PropertyValue $sp 'appId')
                 [pscustomobject]@{ Key = "app-$spId"; Url = "/applications(appId='$appId')?`$select=id,keyCredentials,passwordCredentials" }
                 [pscustomobject]@{ Key = "appowners-$spId"; Url = "/applications(appId='$appId')/owners?`$select=id,displayName,userPrincipalName" }
@@ -2928,11 +3272,12 @@ try {
     foreach ($sp in @($spById.Values)) {
         if (-not $workloadIds.Contains([string](Get-PropertyValue $sp 'id'))) { $null = Get-FirstPartyCredentialIssue -ServicePrincipal $sp }
     }
-    Write-Host "Workload identities with access: $($workloadRows.Count) of $($spById.Count) service principal(s)" -ForegroundColor Green
+    Write-Host "Workload identities with access: $($workloadRows.Count); service principals inspected for credentials: $($spById.Count)" -ForegroundColor Green
 } catch {
     $workloadError = [string]$_.Exception.Message
-    Write-Warning "Workload identity lookup failed: $workloadError"
+    Write-CollectionFailure "Workload identity lookup failed: $workloadError"
 }
+$workloadDetail = $workloadRequests = $spById = $null
 $workloadData = if ($workloadRows.Count) {
     @($workloadRows | Sort-Object Name)
 } else {
@@ -2941,6 +3286,7 @@ $workloadData = if ($workloadRows.Count) {
         })
 }
 # === Phase 3: per-user enrichment (display name, sign-in, licenses) ===
+Start-AuditPhase '3 - User enrichment'
 Write-Host "`nPhase 3 - User enrichment (base + license)" -ForegroundColor Cyan
 $phase3Total = $allUserIds.Count
 $phase3Index = 0
@@ -2955,6 +3301,7 @@ foreach ($uid in $allUserIds) {
         AccountEnabled = $null
         LastSignIn     = $null
         Licenses       = ''
+        ProductivityLicenses = ''
         ManagerEmail   = $null
     }
     $bu = if ($bulkUserLookup.ContainsKey($uid)) { $bulkUserLookup[$uid] } else { $null }
@@ -3001,51 +3348,54 @@ $syncedCount = @($script:userEnrichmentCache.Values | Where-Object { $_.OnPremSy
 $cloudNativeCount = @($script:userEnrichmentCache.Values | Where-Object { $_.OnPremSync -eq $false }).Count
 Write-Host "On-prem synced: $syncedCount; cloud-native: $cloudNativeCount" -ForegroundColor Green
 # === Phase 3D: manager email batch lookup ===
+Start-AuditPhase '3D - Managers'
 Write-Host "`nPhase 3D - Manager email enrichment (batch)" -ForegroundColor Cyan
-$managerReqs = @($allUserIds | ForEach-Object {
-        [pscustomobject]@{ Key = $_; Url = "/users/$_/manager?`$select=userPrincipalName,mail" }
-    })
-$managerResps = Get-GraphBatchResponseMap -RequestItems $managerReqs -ApiVersion 'v1.0' -Activity 'Manager lookup'
-foreach ($uid in $allUserIds) {
-    $email = ''
-    if ($managerResps.ContainsKey($uid)) {
+for ($i = 0; $i -lt $allUserIds.Count; $i += $BatchSize) {
+    $ids = $allUserIds[$i..([math]::Min($i + $BatchSize, $allUserIds.Count) - 1)]
+    $managerReqs = @(foreach ($uid in $ids) {
+            @{ Key = $uid; Url = "/users/$uid/manager?`$select=userPrincipalName,mail" }
+        })
+    $managerResps = Get-GraphBatchResponseMap -RequestItems $managerReqs -ApiVersion 'v1.0' -Activity 'Manager lookup' -AllowNotFound
+    foreach ($uid in $ids) {
         $r = $managerResps[$uid]
-        if ($r.status -ge 200 -and $r.status -lt 300) {
-            $email = [string](Coalesce (Get-PropertyValue $r.body 'userPrincipalName') (Get-PropertyValue $r.body 'mail'))
+        if ($r -and $r.status -eq 200) {
+            $script:userEnrichmentCache[$uid].ManagerEmail = [string](Coalesce $r.body['userPrincipalName'] $r.body['mail'])
         }
     }
-    $script:userEnrichmentCache[$uid].ManagerEmail = $email
+    Write-Progress -Id 40 -Activity 'Manager lookup' -PercentComplete (100 * $i / $allUserIds.Count)
 }
+Write-Progress -Id 40 -Activity 'Manager lookup' -Completed
 Write-Host 'Manager enrichment complete.' -ForegroundColor Green
 # === Phase 3E: non-PIM group memberships per user ===
+Start-AuditPhase '3E - Other memberships'
 Write-Host "`nPhase 3E - Other group membership (batch)" -ForegroundColor Cyan
 $pimGroupIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($g in $script:roleAssignmentGroupMap.Keys) { $null = $pimGroupIds.Add($g) }
-$ogReqs = @($allUserIds | ForEach-Object {
-        [pscustomobject]@{
-            Key = $_
-            Url = "/users/$_/transitiveMemberOf/microsoft.graph.group?`$select=id,displayName,groupTypes,membershipRule"
-        }
-    })
-$ogResps = Get-GraphBatchResponseMap -RequestItems $ogReqs -ApiVersion 'v1.0' -Activity 'Other groups lookup'
-foreach ($uid in $allUserIds) {
-    $labels = [System.Collections.Generic.List[string]]::new()
-    if ($ogResps.ContainsKey($uid)) {
+$breakGlassGroups = @{}
+for ($i = 0; $i -lt $allUserIds.Count; $i += $BatchSize) {
+    $ids = $allUserIds[$i..([math]::Min($i + $BatchSize, $allUserIds.Count) - 1)]
+    $ogReqs = @(foreach ($uid in $ids) {
+            @{ Key = $uid; Url = "/users/$uid/transitiveMemberOf/microsoft.graph.group?`$select=id,displayName,groupTypes&`$top=999&`$count=true" }
+        })
+    $ogResps = Get-GraphBatchResponseMap -RequestItems $ogReqs -ApiVersion 'v1.0' -Activity 'Other groups lookup'
+    foreach ($uid in $ids) {
         $r = $ogResps[$uid]
-        if ($r.status -ge 200 -and $r.status -lt 300) {
-            $items = @(Get-PropertyValue $r.body 'value')
-            Add-OtherGroupLabels -Groups $items -Labels $labels -ExcludeGroupIds $pimGroupIds
-            $next = [string](Get-PropertyValue $r.body '@odata.nextLink')
-            if ($next) {
-                $more = Get-GraphCollection -Uri $next -Activity "Other groups continuation for $uid"
-                Add-OtherGroupLabels -Groups $more -Labels $labels -ExcludeGroupIds $pimGroupIds
-            }
+        if (-not $r -or $r.status -ne 200) { continue }
+        $labels = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        Add-OtherGroupLabels -Groups $r.body.value -Labels $labels -ExcludeGroupIds $pimGroupIds
+        $script:userOtherGroupsMap[$uid] = $labels
+        if ($script:breakGlassIds.Contains($uid)) {
+            $breakGlassGroups[$uid] = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($memberOf in $r.body.value) { $null = $breakGlassGroups[$uid].Add($memberOf.id) }
         }
     }
-    if (-not $script:userOtherGroupsMap.ContainsKey($uid)) { $script:userOtherGroupsMap[$uid] = $labels }
+    Write-Progress -Id 41 -Activity 'Other group lookup' -PercentComplete (100 * $i / $allUserIds.Count)
 }
+Write-Progress -Id 41 -Activity 'Other group lookup' -Completed
+$ogResps = $null
 Write-Host 'Other group enrichment complete.' -ForegroundColor Green
 # === Phase 3F: Conditional Access exclusion mapping (active policies; direct + transitive group exclusions) ===
+Start-AuditPhase '3F - CA exclusions'
 Write-Host "`nPhase 3F - Conditional Access exclusion mapping" -ForegroundColor Cyan
 $activeCa = @()
 $caPolicies = @()
@@ -3053,7 +3403,12 @@ try {
     $reportUserIdSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($uid in $allUserIds) { $null = $reportUserIdSet.Add($uid) }
     foreach ($uid in $script:breakGlassIds) { $null = $reportUserIdSet.Add($uid) }
-    $caPolicies = @(Get-GraphCollection -Uri 'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies' -Activity 'CA policies')
+    try {
+        $caPolicies = @(Get-GraphCollection -Uri 'https://graph.microsoft.com/beta/identity/conditionalAccess/policies?$expand=*&$top=999' -Activity 'CA policies')
+    } catch {
+        Write-CollectionFailure "Expanded CA policies unavailable, using v1.0 policies: $($_.Exception.Message)"
+        $caPolicies = @(Get-GraphCollection -Uri 'https://graph.microsoft.com/v1.0/identity/conditionalAccess/policies' -Activity 'CA policies')
+    }
     $activeCa = @($caPolicies | Where-Object { [string](Get-PropertyValue $_ 'state') -ieq 'enabled' })
     Write-Host "Active CA policies: $($activeCa.Count) of $($caPolicies.Count)" -ForegroundColor Green
     $excludedGroupPolicyMap = @{}
@@ -3074,36 +3429,31 @@ try {
         }
     }
     Write-Host "Excluded groups to enumerate: $($excludedGroupPolicyMap.Count)" -ForegroundColor Green
+    Read-GroupMembers -GroupIds @($excludedGroupPolicyMap.Keys)
     foreach ($egid in $excludedGroupPolicyMap.Keys) {
         $polNames = @($excludedGroupPolicyMap[$egid])
-        try {
-            $members = @(Invoke-WithRetry -Description "CA excluded group members $egid" -Operation {
-                    Get-MgGroupTransitiveMember -GroupId $egid -All -ErrorAction Stop
-                })
-            foreach ($m in $members) {
-                if ((Get-NestedProp $m 'AdditionalProperties' '@odata.type') -ne '#microsoft.graph.user') { continue }
-                $mid = [string](Get-PropertyValue $m 'Id')
-                if (-not $mid -or -not $reportUserIdSet.Contains($mid)) { continue }
-                foreach ($pn in $polNames) {
-                    Add-UniqueMapValue -Map $script:userCaExclusionMap -Key $mid -Value $pn
-                }
+        foreach ($mid in $script:groupMemberUserMap[$egid]) {
+            if (-not $reportUserIdSet.Contains($mid)) { continue }
+            foreach ($pn in $polNames) {
+                Add-UniqueMapValue -Map $script:userCaExclusionMap -Key $mid -Value $pn
             }
-        } catch {
-            Write-Warning "CA excluded group $egid enumeration failed: $($_.Exception.Message)"
         }
     }
     Write-Host "Report users excluded from at least one active CA policy: $($script:userCaExclusionMap.Count)" -ForegroundColor Green
-} catch { Write-Warning "CA exclusion mapping failed: $($_.Exception.Message)" }
+} catch { Write-CollectionFailure "CA exclusion mapping failed: $($_.Exception.Message)" }
 # Break-glass lock-out: enabled CA policies that target the account (all users, the user, a group or a role it holds) without excluding it.
 foreach ($bgUpn in @($breakGlassIdByUpn.Keys)) {
     $bgId = $breakGlassIdByUpn[$bgUpn]
-    $bgGroupIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    try {
-        foreach ($g in @(Get-GraphCollection -Uri "https://graph.microsoft.com/v1.0/users/$bgId/transitiveMemberOf/microsoft.graph.group?`$select=id" -Activity "Break-glass groups $bgUpn")) {
-            $null = $bgGroupIds.Add([string](Get-PropertyValue $g 'id'))
+    $bgGroupIds = $breakGlassGroups[$bgId]
+    if ($null -eq $bgGroupIds) {
+        $bgGroupIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        try {
+            foreach ($g in @(Get-GraphCollection -Uri "https://graph.microsoft.com/v1.0/users/$bgId/transitiveMemberOf/microsoft.graph.group?`$select=id&`$count=true&`$top=999" -Activity "Break-glass groups $bgUpn" -Headers @{ ConsistencyLevel = 'eventual' })) {
+                $null = $bgGroupIds.Add([string](Get-PropertyValue $g 'id'))
+            }
+        } catch {
+            Write-CollectionFailure "Break-glass group lookup failed for ${bgUpn}: $($_.Exception.Message)"
         }
-    } catch {
-        Write-Warning "Break-glass group lookup failed for ${bgUpn}: $($_.Exception.Message)"
     }
     $bgRoleIds = @(if ($script:userRoleMap.ContainsKey($bgId)) {
             $script:userRoleMap[$bgId] | ForEach-Object { $roleTemplateIdByName[$_] } | Where-Object { $_ }
@@ -3141,6 +3491,7 @@ foreach ($bgUpn in @($breakGlassIdByUpn.Keys)) {
     }
 }
 # === Phase 3G: registered authentication methods of privileged accounts ===
+Start-AuditPhase '3G - Account worksheets'
 Write-Host "`nPhase 3G - Authentication methods of privileged accounts" -ForegroundColor Cyan
 $authMethods = [PSCustomObject]@{ Map = @{}; Denied = $false; Status = 'not checked' }
 try {
@@ -3151,7 +3502,7 @@ try {
     $authMethods.Status = "not readable: $($_.Exception.Message)"
     Write-Warning "Authentication methods lookup failed: $($_.Exception.Message)"
 }
-$totalUserHits = [int](($script:groupMemberUserMap.Values | ForEach-Object { $_.Count } | Measure-Object -Sum).Sum ?? 0)
+$totalUserHits = [int](($groupTargets | ForEach-Object { if ($script:groupMemberUserMap.ContainsKey($_.GroupId)) { $script:groupMemberUserMap[$_.GroupId].Count } } | Measure-Object -Sum).Sum ?? 0)
 $totalSignInMisses = @($script:userEnrichmentCache.Values | Where-Object {
         [string]::IsNullOrWhiteSpace([string]$_.LastSignIn)
     }).Count
@@ -3264,6 +3615,7 @@ if ($gaRole) {
 }
 # --- Build "Entra Groups" sheet: every group holding an Entra role (active or eligible) PLUS every -NamingPrefix group, with PIM-for-Groups configuration and membership ---
 Write-Host "`nBuilding Entra Groups sheet data..." -ForegroundColor Cyan
+Start-AuditPhase 'Group worksheets'
 $pimGroupRows = [System.Collections.Generic.List[object]]::new()
 $pimGroupGids = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($gid in $script:groupActiveRoleMap.Keys) { $null = $pimGroupGids.Add([string]$gid) }
@@ -3271,6 +3623,11 @@ foreach ($gid in $script:groupEligibleRoleMap.Keys) { $null = $pimGroupGids.Add(
 foreach ($gid in $script:prefixDiscoveredGroups) {
     $null = $pimGroupGids.Add([string]$gid)
 }  # -NamingPrefix groups belong on this sheet even when they hold no Entra role yet
+$reportGroups = [Collections.Generic.HashSet[string]]::new($pimGroupGids, [StringComparer]::OrdinalIgnoreCase)
+foreach ($gid in $azureGroupAccessMap.Keys) {
+    if (Get-GroupMemberUpns $gid) { $null = $reportGroups.Add($gid) }
+}
+Read-GroupReportData @($reportGroups)
 $unusedRoleAssignable = @{}
 # CA include/exclude groups are made role-assignable on purpose, so only privileged admins can change who a policy applies to.
 $caGroupIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -3305,7 +3662,7 @@ foreach ($gid in ($pimGroupGids | Sort-Object)) {
     $activeMembers = if ($pim.Enabled -eq 'Yes') {
         Get-PimGroupMemberUpns -GroupId $gid -Kind assignmentScheduleInstances
     } else { '' }
-    $permanentMembers = @(if ($pim.Enabled -eq 'Yes') {
+    $permanentMembers = @(if ($pim.Enabled -eq 'Yes' -and $script:groupReport["assignmentScheduleInstances-$gid"]?.status -eq 200) {
             Get-PermanentGroupMembers -Members $members -ActiveMembers $activeMembers
         })
     $groupIssues = [System.Collections.Generic.List[string]]::new()
@@ -3370,7 +3727,7 @@ foreach ($gid in ($azureGroupAccessMap.Keys | Sort-Object)) {
     $activeMembers = if ($pim.Enabled -eq 'Yes') {
         Get-PimGroupMemberUpns -GroupId $gid -Kind assignmentScheduleInstances
     } else { '' }
-    $permanentMembers = @(if ($pim.Enabled -eq 'Yes') {
+    $permanentMembers = @(if ($pim.Enabled -eq 'Yes' -and $script:groupReport["assignmentScheduleInstances-$gid"]?.status -eq 200) {
             Get-PermanentGroupMembers -Members $members -ActiveMembers $activeMembers
         })
     $findings = [System.Collections.Generic.List[string]]::new()
@@ -3386,7 +3743,7 @@ foreach ($gid in ($azureGroupAccessMap.Keys | Sort-Object)) {
         Add-Finding -CheckId $CheckId -Severity $Severity -Area $Area -Object $gname -Detail $Detail -Remediation $Remediation
     }
     foreach ($p in $permanentPairs) {
-        $mediatedByPim = $pim.Enabled -eq 'Yes' -and -not $permanentMembers.Count
+        $mediatedByPim = $pim.Enabled -eq 'Yes' -and $script:groupReport["assignmentScheduleInstances-$gid"]?.status -eq 200 -and -not $permanentMembers.Count
         & $addFinding 'AZ-GROUP-PERMANENT-ROLE' $(if ($mediatedByPim) { 'Info' } elseif ($privilegedPairs -contains $p) { 'High' } else { 'Low' }) "permanent (non-PIM) Azure role assignment: $p$(if ($mediatedByPim) {'; group access is mediated by PIM for Groups because there are no permanent members.'} else {' (use PIM for Azure resources).'})" $(if ($mediatedByPim) {
                 'Verify PIM for Groups eligibility and approval controls; no change to the Azure role assignment is required for this access path.'
             } else {
@@ -3398,7 +3755,7 @@ foreach ($gid in ($azureGroupAccessMap.Keys | Sort-Object)) {
     }
     # Eligible-only access is not standing: members still have to activate through PIM for Azure resources.
     $standingPairs = @(@($permanentPairs) + @($activePairs) | Sort-Object -Unique)
-    if ($pim.Enabled -ne 'Yes' -and $standingPairs.Count) {
+    if ($pim.Enabled -like 'No*' -and $standingPairs.Count) {
         & $addFinding 'AZ-GROUP-STANDING-MEMBERS' $(if (@($standingPairs | Where-Object { $privilegedPairs -contains $_ }).Count) { 'High' } else { 'Medium' }) "membership is permanent: PIM for Groups is not enabled, so $(@($members -split "`n").Count) member(s) hold standing Azure access: $($standingPairs -join '; ')." 'Enable PIM for Groups and make members eligible, or make the Azure assignment eligible.'
     }
     if ($permanentMembers.Count) {
@@ -3463,11 +3820,7 @@ $azurePolicyData = if ($azurePolicyRows.Count) {
 }
 # --- Build No-MFA sheet rows (excluded CA policies replaces the old exclusion-group column at col M) ---
 Write-Host "`nBuilding No MFA sheet data..." -ForegroundColor Cyan
-$upnToUserId = @{}
-foreach ($uid in $script:userEnrichmentCache.Keys) {
-    $u = [string]$script:userEnrichmentCache[$uid].UPN
-    if ($u) { $upnToUserId[$u.ToLowerInvariant()] = $uid }
-}
+Start-AuditPhase 'No MFA worksheet'
 $noMfaRows = [System.Collections.Generic.List[object]]::new()
 $addedIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 foreach ($row in $issues) {
@@ -3537,31 +3890,45 @@ foreach ($uid in ($script:noMfaUserIds | Sort-Object)) {
 $noMfaRows = @($noMfaRows | Sort-Object UserAccount)
 Write-Host "No MFA sheet rows: $($noMfaRows.Count)" -ForegroundColor Green
 # --- Build Conditional Access documentation sheet (all-empty columns dropped) ---
+Start-AuditPhase 'Conditional Access worksheet'
 Write-Host "`nBuilding Conditional Access sheet data..." -ForegroundColor Cyan
-$caRows = Remove-EmptyColumns -Rows (Build-ConditionalAccessRows)
-$caData = if (@($caRows).Count) { $caRows } else {
+$script:locationsFailed = $false
+$servicePrincipals = $null
+$inventoryFailed = $false
+if ($ExportConditionalAccess) {
+    try {
+        $servicePrincipals = Invoke-WithRetry -Description 'Service principals (CA export)' -Operation {
+            Get-MgServicePrincipal -All -PageSize 100 -Property 'id,appId,displayName,servicePrincipalType,appOwnerOrganizationId,tags' -ErrorAction Stop
+        }
+        foreach ($sp in $servicePrincipals) { Add-SpName $sp }
+    } catch {
+        $inventoryFailed = $true
+        Write-CollectionFailure "CA export service principal inventory failed: $($_.Exception.Message)"
+    }
+}
+if (-not $ExportConditionalAccess -or $inventoryFailed) {
+    try { Read-CaSpNames $caPolicies } catch { Write-CollectionFailure "CA application names incomplete: $($_.Exception.Message)" }
+}
+$caRows = @(Remove-EmptyColumns -Rows (Build-ConditionalAccessRows))
+$caData = if ($caRows.Count) { $caRows } else {
     @([PSCustomObject]@{ Notice = 'No conditional access policies returned (or the query failed).' })
 }
-Write-Host "Conditional Access rows: $(@($caRows).Count); columns kept: $(if (@($caRows).Count) { @($caRows[0].PSObject.Properties.Name).Count } else { 0 })" -ForegroundColor Green
+Write-Host "Conditional Access rows: $($caRows.Count); columns kept: $(if ($caRows.Count) { @($caRows[0].PSObject.Properties.Name).Count } else { 0 })" -ForegroundColor Green
 # --- Conditional Access offline export: another script reads this JSON, so keep the SDK cmdlets, the key names and ConvertTo-Json -Depth 25 ---
-Write-Host "`nWriting Conditional Access offline export..." -ForegroundColor Cyan
-$CaExportPath = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($OutputPath), 'ca-offline-export.json')
-$caExportStatus = $CaExportPath
-try {
+$caExportStatus = 'Not requested'
+if ($ExportConditionalAccess) {
+    Start-AuditPhase 'Conditional Access offline export'
+    Write-Host "`nWriting Conditional Access offline export..." -ForegroundColor Cyan
+    $CaExportPath = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($OutputPath), 'ca-offline-export.json')
+    try {
+    if ($inventoryFailed -or $script:locationsFailed) { throw 'Required CA inventory incomplete; not writing the offline export.' }
     & {
         # @() inside each retried block stops a retry repeating pages already returned; none outside, so one item stays a JSON object as before.
-        $tenant = Invoke-WithRetry -Description 'Organization (CA export)' -Operation { @(Get-MgOrganization -Top 1 -ErrorAction Stop) }
+        $tenant = $script:organization
         $policies = Invoke-WithRetry -Description 'CA policies (CA export)' -Operation { @(Get-MgBetaIdentityConditionalAccessPolicy -All -ErrorAction Stop) }
-        $namedLocations = Invoke-WithRetry -Description 'Named locations (CA export)' -Operation {
-            @(Get-MgBetaIdentityConditionalAccessNamedLocation -All -ErrorAction Stop)
-        }
-        $servicePrincipals = Invoke-WithRetry -Description 'Service principals (CA export)' -Operation {
-            @(Get-MgServicePrincipal -All -PageSize 999 -Property 'id,appId,displayName,servicePrincipalType,appOwnerOrganizationId,tags' -ErrorAction Stop)
-        }
         $authStrengthPolicies = Invoke-WithRetry -Description 'Authentication strengths (CA export)' -Operation {
             @(Get-MgBetaPolicyAuthenticationStrengthPolicy -All -ErrorAction Stop)
         }
-        $subscribedSkus = Invoke-WithRetry -Description 'Subscribed SKUs (CA export)' -Operation { @(Get-MgSubscribedSku -All -ErrorAction Stop) }
         $objectIds = [System.Collections.Generic.HashSet[string]]::new()
         foreach ($p in $policies) {
             $u = if ($null -ne $p.Conditions) { $p.Conditions.Users }
@@ -3583,7 +3950,7 @@ try {
             tenantId                       = $tenant.Id
             tenantDisplayName              = $tenant.DisplayName
             conditionalAccessPolicies      = $policies
-            namedLocations                 = $namedLocations
+            namedLocations                 = $script:exportLocations
             servicePrincipals              = $servicePrincipals
             directoryObjects               = $directoryObjects
             authenticationStrengthPolicies = $authStrengthPolicies
@@ -3591,10 +3958,13 @@ try {
         }
         $export | ConvertTo-Json -Depth 25 | Out-File -LiteralPath $CaExportPath -Encoding utf8
         Write-Host "Saved $CaExportPath ($(@($policies).Count) CA policies, $(@($servicePrincipals).Count) service principals, $(@($directoryObjects | Where-Object { $_ }).Count) of $($objectIds.Count) referenced directory objects resolved)" -ForegroundColor Green
+        }
+        $caExportStatus = $CaExportPath
+    } catch {
+        $caExportStatus = "failed: $($_.Exception.Message)"
+        Write-CollectionFailure "Conditional Access offline export failed: $($_.Exception.Message)"
     }
-} catch {
-    $caExportStatus = "failed: $($_.Exception.Message)"
-    Write-Warning "Conditional Access offline export failed: $($_.Exception.Message)"
+    $servicePrincipals = $null
 }
 # --- Console summary ---
 Write-Host "`nSummary" -ForegroundColor Cyan
@@ -3636,7 +4006,7 @@ if ($NamingPrefix) {
     "Workload identity rows:              $($workloadRows.Count)"
     "Findings:                            $($script:findingRows.Count) ($((@($script:findingRows | Group-Object Severity | ForEach-Object { "$($_.Name) $($_.Count)" })) -join ', '))"
     "PIM-enabled groups w/ eligible mbrs: $($script:groupPimEligibleMemberMap.Count)"
-    "Conditional Access policy rows:      $(@($caRows).Count)"
+    "Conditional Access policy rows:      $($caRows.Count)"
 ) | ForEach-Object { Write-Host $_ }
 if ($azureSweepError) {
     Write-Host "Azure sweep ERROR:                   $azureSweepError" -ForegroundColor Yellow
@@ -3681,7 +4051,7 @@ foreach ($pair in @(
         @('inactive admins', $inactiveRows.Count), @('Tier 0 role reduction', @($tier0ReductionRows).Count),
         @('entra groups', $pimGroupRows.Count), @('azure groups', $azureGroupRows.Count),
         @('Azure Role Policies', $azurePolicyRows.Count), @('Workload Identities', $workloadRows.Count),
-        @('No MFA', $noMfaRows.Count), @('Conditional Access', @($caRows).Count)
+        @('No MFA', $noMfaRows.Count), @('Conditional Access', $caRows.Count)
     )) {
     $summary["Rows: $($pair[0])"] = $pair[1]
 }
@@ -3689,11 +4059,14 @@ $summary['Azure scopes swept'] = if (@($azScopes).Count) { @($azScopes) -join "`
 $summary['Azure sweep error'] = if ($azureSweepError) { $azureSweepError } else { 'None' }
 $summary['Root scope (/)'] = $rootScopeStatus
 $summary['Failed groups'] = if ($groupFailures.Count) { ($groupFailures | Sort-Object) -join "`n" } else { 'None' }
+$summary['Collection errors'] = if ($script:collectionFailures.Count) {
+    "INCOMPLETE: $($script:collectionFailures.Count) error(s). First 20:`n" + (($script:collectionFailures | Select-Object -First 20) -join "`n")
+} else { 'None' }
 $summaryData = @($summary.GetEnumerator() | ForEach-Object {
         [PSCustomObject]@{ Item = [string]$_.Key; Value = [string]$_.Value }
     })
 # --- Workbook export (Sheet 1 first, then append the issue + CA sheets) ---
-if (Test-Path -LiteralPath $OutputPath) { Remove-Item -LiteralPath $OutputPath -Force }
+Start-AuditPhase 'Workbook assembly'
 $activeData = if ($activeRows.Count) {
     @($activeRows   | Select-Object * -ExcludeProperty HasPrivilegedAccess)
 } else {
@@ -3707,7 +4080,7 @@ $inactiveData = if ($inactiveRows.Count) {
 $noMfaData = if ($noMfaRows.Count) {
     $noMfaRows
 } else {
-    @([PSCustomObject]@{ Notice = 'No users without MFA found (or the query failed).' })
+    @([PSCustomObject]@{ Notice = $(if ($registrationError) { "Authentication registration INCOMPLETE: $registrationError" } else { 'No users without MFA found.' }) })
 }
 $severityRank = @{ Critical = 0; High = 1; Medium = 2; Low = 3; Info = 4 }
 $findingsData = if ($script:findingRows.Count) {
@@ -3715,26 +4088,28 @@ $findingsData = if ($script:findingRows.Count) {
 } else {
     @([PSCustomObject]@{ Notice = 'No findings.' })
 }
-$pkgF = $findingsData |
-    Export-Excel -Path $OutputPath -WorksheetName 'Findings' -AutoSize -AutoFilter -FreezeTopRow -BoldTopRow -TableStyle Medium2 -PassThru
-Set-SheetWidths -Worksheet $pkgF.Workbook.Worksheets['Findings'] -Widths $FindingWidths
-Close-ExcelPackage $pkgF
-$pkgS = $summaryData |
-    Export-Excel -Path $OutputPath -WorksheetName 'Summary' -AutoSize -FreezeTopRow -BoldTopRow -TableStyle Medium2 -NoNumberConversion 'Value' -Append -PassThru
-Set-SheetWidths -Worksheet $pkgS.Workbook.Worksheets['Summary'] -Widths @(30, 100)
-Close-ExcelPackage $pkgS
-$pkg1 = ($report | Sort-Object RiskCategory, RoleName) |
-    Export-Excel -Path $OutputPath -WorksheetName 'PIM Role Configurations' -AutoSize -AutoFilter -FreezeTopRow -BoldTopRow -TableStyle Medium2 -Append -PassThru
-$ws1 = $pkg1.Workbook.Worksheets['PIM Role Configurations']
-$ws1.Column(3).Width = 50
-$ws1.Column(4).Width = 50
-$ws1.Column(6).Width = 25
-$ws1.Column(7).Width = 18
-$ws1.Column(8).Width = 35
-$ws1.Column(9).Width = 50
-Set-ExcelRange -Worksheet $ws1 -Range $ws1.Dimension.Address -WrapText
-Close-ExcelPackage $pkg1
-foreach ($t in @(
+$pkg = [OfficeOpenXml.ExcelPackage]::new()
+$longValues = [Collections.Generic.List[object]]::new()
+try {
+    $excel = @{ ExcelPackage = $pkg; FreezeTopRow = $true; BoldTopRow = $true; TableStyle = 'Medium2'; PassThru = $true }
+    Split-LongCells $findingsData 'Findings'
+    $null = $findingsData | Export-Excel @excel -WorksheetName 'Findings' -AutoFilter
+    Set-SheetWidths -Worksheet $pkg.Workbook.Worksheets['Findings'] -Widths $FindingWidths
+    Split-LongCells $summaryData 'Summary'
+    $null = $summaryData | Export-Excel @excel -WorksheetName 'Summary' -NoNumberConversion 'Value'
+    Set-SheetWidths -Worksheet $pkg.Workbook.Worksheets['Summary'] -Widths @(30, 100)
+    $roleRows = @($report | Sort-Object RiskCategory, RoleName)
+    Split-LongCells $roleRows 'PIM Role Configurations'
+    $null = $roleRows | Export-Excel @excel -WorksheetName 'PIM Role Configurations' -AutoSize -AutoFilter
+    $ws1 = $pkg.Workbook.Worksheets['PIM Role Configurations']
+    $ws1.Column(3).Width = 50
+    $ws1.Column(4).Width = 50
+    $ws1.Column(6).Width = 25
+    $ws1.Column(7).Width = 18
+    $ws1.Column(8).Width = 35
+    $ws1.Column(9).Width = 50
+    Set-ExcelRange -Worksheet $ws1 -Range $ws1.Dimension.Address -WrapText
+    foreach ($t in @(
         @{ Data = $activeData; Name = 'active admins'; Widths = $IssueWidths }
         @{ Data = $inactiveData; Name = 'inactive admins'; Widths = $IssueWidths }
         @{ Data = $tier0ReductionRows; Name = 'Tier 0 role reduction'; Widths = $Tier0Widths }
@@ -3743,20 +4118,31 @@ foreach ($t in @(
         @{ Data = $azurePolicyData; Name = 'Azure Role Policies'; Widths = $AzurePolicyWidths }
         @{ Data = $workloadData; Name = 'Workload Identities'; Widths = $WorkloadWidths }
         @{ Data = $noMfaData; Name = 'No MFA'; Widths = $NoMfaWidths }
-    )) {
-    $pkg = $t.Data |
-        Export-Excel -Path $OutputPath -WorksheetName $t.Name -AutoSize -AutoFilter -FreezeTopRow -BoldTopRow -TableStyle Medium2 -Append -PassThru
-    Set-SheetWidths -Worksheet $pkg.Workbook.Worksheets[$t.Name] -Widths $t.Widths
-    Close-ExcelPackage $pkg
+        )) {
+        Split-LongCells $t.Data $t.Name
+        $null = $t.Data | Export-Excel @excel -WorksheetName $t.Name -AutoFilter
+        Set-SheetWidths -Worksheet $pkg.Workbook.Worksheets[$t.Name] -Widths $t.Widths
+    }
+    # Conditional Access sheet: dynamic columns -> AutoSize then cap width at 55 and wrap
+    Split-LongCells $caData 'Conditional Access'
+    $null = $caData | Export-Excel @excel -WorksheetName 'Conditional Access' -AutoSize -AutoFilter
+    $wsCa = $pkg.Workbook.Worksheets['Conditional Access']
+    for ($c = 1; $c -le $wsCa.Dimension.Columns; $c++) {
+        if ($wsCa.Column($c).Width -gt 55) { $wsCa.Column($c).Width = 55 }
+    }
+    Set-ExcelRange -Worksheet $wsCa -Range $wsCa.Dimension.Address -WrapText
+    if ($longValues.Count) {
+        $null = $longValues | Export-Excel @excel -WorksheetName 'Long values' -AutoFilter -NoNumberConversion 'Text'
+        Set-SheetWidths -Worksheet $pkg.Workbook.Worksheets['Long values'] -Widths @(30, 12, 45, 10, 90)
+    }
+    Start-AuditPhase 'Workbook save'
+    if ($PerformanceDiagnostics) {
+        $null = $script:performanceRows | Export-Excel @excel -WorksheetName 'Performance' -AutoFilter -AutoSize
+    }
+    $pkg.SaveAs([IO.FileInfo]$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath))
+} finally {
+    $pkg.Dispose()
 }
-# Conditional Access sheet: dynamic columns -> AutoSize then cap width at 55 and wrap
-$pkgCa = $caData |
-    Export-Excel -Path $OutputPath -WorksheetName 'Conditional Access' -AutoSize -AutoFilter -FreezeTopRow -BoldTopRow -TableStyle Medium2 -Append -PassThru
-$wsCa = $pkgCa.Workbook.Worksheets['Conditional Access']
-for ($c = 1; $c -le $wsCa.Dimension.Columns; $c++) {
-    if ($wsCa.Column($c).Width -gt 55) { $wsCa.Column($c).Width = 55 }
-}
-Set-ExcelRange -Worksheet $wsCa -Range $wsCa.Dimension.Address -WrapText
-Close-ExcelPackage $pkgCa
+Start-AuditPhase
 Write-Host ''
 Write-Host "Done. v$ScriptVersion saved to $OutputPath" -ForegroundColor Green

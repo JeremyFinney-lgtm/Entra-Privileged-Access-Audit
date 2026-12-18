@@ -51,14 +51,28 @@ pwsh -NoProfile -File .\Invoke-PrivilegedAccessAudit.ps1 `
 | Parameter | Purpose |
 |---|---|
 | `-AzureSubscriptionId` | Limit the Azure sweep to one subscription. By default, every management group and every enabled subscription is swept. |
-| `-NamingPrefix` | Also report groups whose display name starts with this prefix, with their transitive members. |
+| `-NamingPrefix` | Also report groups whose display name starts with this prefix, with their transitive members, even without PIM or a directory role. Prefix membership alone does not classify a user as an Entra or Azure administrator. |
 | `-ServiceAccountPrefix` | UPN prefix for service accounts. They stay in the report but do not raise direct active-assignment findings. |
 | `-BreakGlassUpn` | Emergency-access accounts (see below). |
-| `-OutputPath` | Workbook path. `ca-offline-export.json` is written to the same folder. |
+| `-OutputPath` | Workbook path. |
+| `-ExportConditionalAccess` | Also write `ca-offline-export.json` in the workbook folder. This includes a full service principal inventory. |
+| `-PerformanceDiagnostics` | Show collection timings and progress, and add a Performance worksheet. |
 | `-ClientId`, `-TenantId`, `-CertificateThumbprint` | Sign in as an app registration (see below). |
 | `-InstallMissingModules` | Retained for compatibility; missing modules are installed automatically. |
 
 Run `Get-Help .\Invoke-PrivilegedAccessAudit.ps1 -Full` for the full help.
+
+### Large tenants
+
+```powershell
+pwsh -NoProfile -File .\Invoke-PrivilegedAccessAudit.ps1 -NamingPrefix 'PIM-' -PerformanceDiagnostics
+```
+
+The audit keeps the bulk user and sign-in query. It reads the authentication registration report once, reuses group memberships across Entra, Azure and Conditional Access, and requests managers and other memberships only for account worksheets. The Entra groups sheet still includes all matching prefix groups and their members.
+
+The workload collector checks service principals with Entra roles, privileged Azure access or listed Graph permissions, plus Microsoft first-party credentials across the tenant. It normally requests credential metadata for these candidates only. For a dense workload population it can be cheaper to page the full collection and retain just the candidates. Without the offline export, the Conditional Access sheet looks up only referenced application and service principal names not already known.
+
+With `-PerformanceDiagnostics`, compare phase duration, Graph and ARM calls, batch items, pages, retries, wait time, membership cache hits and misses, and process memory. Calls and latency are measured at the script's request wrappers; SDK-internal requests, retries and pages are not counted separately. Group processing time excludes shared network calls. The worksheet includes workbook assembly; the console also reports the final save. Check **Collection errors**, **Failed groups** and **Azure sweep error** in Summary before relying on the findings. An incomplete lookup is not evidence that no access exists.
 
 ### Emergency-access accounts
 
@@ -105,12 +119,16 @@ The workbook contains these sheets:
 | Workload Identities | Privileged service principals, their credentials and owners |
 | No MFA | Accounts without MFA registered |
 | Conditional Access | One row per policy |
+| Performance | Optional phase timing, collection and retry statistics (`-PerformanceDiagnostics`) |
+| Long values | Only when a value exceeds Excel's 32,767-character cell limit. The original cell points here. Join the text parts in part-number order for the specified sheet, row and column. |
 
-The script also writes `ca-offline-export.json` to the same folder. The file contains the tenant's Conditional Access policies, named locations and service principals. It also contains the users, groups and roles that the policies reference, the authentication strengths and the subscribed SKUs, as Microsoft Graph PowerShell objects. Another script reads this file, so don't change its format.
+**Upgrade from v16.60:** Add `-ExportConditionalAccess` to any automation that consumes `ca-offline-export.json`. Without the switch the audit neither writes nor removes an existing JSON file. The Conditional Access worksheet is always included. The optional export preserves the Graph PowerShell object format for policies, named locations, service principals, referenced users, groups and roles, authentication strengths and subscribed SKUs.
 
 > **Both files are sensitive.** They describe your tenant's privileged access and its weaknesses. Store them securely and never commit them; `.gitignore` excludes them. See [SECURITY.md](SECURITY.md).
 
 ## Development and testing
+
+Run `.\tests\AuditPerformance.Tests.ps1` for an offline workbook and request regression check. It requires ImportExcel, uses synthetic data and does not sign in or install modules.
 
 > **Warning:** `Initialize-AuditTestTenant.ps1` changes the connected tenant, including tenant-wide settings. Run it only in a dedicated test or demo tenant.
 

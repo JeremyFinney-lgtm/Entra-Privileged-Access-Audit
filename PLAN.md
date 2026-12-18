@@ -1,6 +1,6 @@
 # Entra Privileged Access Audit: development plan
 
-Current versions: `Invoke-PrivilegedAccessAudit.ps1` v16.60, `Initialize-AuditTestTenant.ps1` v4.9, `Test-AuditReport.ps1` v1.3. Release history is in [CHANGELOG.md](CHANGELOG.md). Check IDs are in [FINDINGS.md](FINDINGS.md) and framework coverage in [FRAMEWORK-MAPPING.md](FRAMEWORK-MAPPING.md).
+Current versions: `Invoke-PrivilegedAccessAudit.ps1` v16.62, `Initialize-AuditTestTenant.ps1` v4.9, `Test-AuditReport.ps1` v1.3. Release history is in [CHANGELOG.md](CHANGELOG.md). Check IDs are in [FINDINGS.md](FINDINGS.md) and framework coverage in [FRAMEWORK-MAPPING.md](FRAMEWORK-MAPPING.md).
 
 Status key: **Planned** (agreed, not started); **Decision pending** (needs the maintainer's go-ahead, usually because it changes real tenant objects or needs a new consent prompt).
 
@@ -10,7 +10,6 @@ Status key: **Planned** (agreed, not started); **Decision pending** (needs the m
 
 | ID | Item | Status |
 |---|---|---|
-| A5 | Report: make `ca-offline-export.json` opt-in with an `-ExportConditionalAccess` switch. It holds full CA policies, referenced users, groups and service principals, and is written by default today. Also name the external script that reads it, or remove "Another script reads this file" from the README and CHANGELOG. | Planned |
 | E1 | Test tenant: safer defaults for a public audience. `$ConfigureCis` is on by default and changes tenant-wide authentication methods, password protection and lockout, and creates enabled CA policies. Make it opt-in (`-ApplyCisBaseline`), and turn `$Force`, `$RemoveObsolete`, `$ConfigureCis` and `$CisCaTargetAllUsers` into parameters so users never edit the script. Consider refusing to run on a tenant with more than *N* users unless an explicit switch is passed. | Planned |
 | H1 | Report: hide Excel columns that have no data in any row, on every sheet. | Planned |
 | H2 | Report: `ADMIN-LICENSED` checks whether the Exchange service plan is enabled for the user, as Maester does. Confirm the Maester method first. | Planned |
