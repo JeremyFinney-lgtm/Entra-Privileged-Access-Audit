@@ -1,12 +1,12 @@
 # Entra Privileged Access Audit
 
-These instructions apply to the whole repository. See [README.md](README.md) for usage and [PLAN.md](PLAN.md) for design constraints and pending decisions. Planned work is not permission to change scope.
+These instructions apply to the whole repository. See [README.md](README.md) for usage and [development/PLAN.md](development/PLAN.md) for design constraints and pending decisions. Planned work is not permission to change scope.
 
 ## Boundaries
 
 - `Invoke-PrivilegedAccessAudit.ps1` is read-only. Use read-only Microsoft Graph permissions and Azure Reader access. Support both interactive and certificate-based sign-in.
-- `Test-AuditReport.ps1` validates a workbook against expected results offline. Keep it independent of tenant sign-in.
-- `Initialize-AuditTestTenant.ps1` **changes tenant-wide settings**. Never run setup or cleanup without explicit authorization for a dedicated test tenant. Preserve confirmation, `-WhatIf`, the state ledger and cleanup safeguards. Do not expand the managed objects or tenant-wide exceptions without approval.
+- `development/Test-AuditReport.ps1` validates a workbook against expected results offline. Keep it independent of tenant sign-in.
+- `development/Initialize-AuditTestTenant.ps1` **changes tenant-wide settings** when `-ApplyCisBaseline` is used. Never run setup or cleanup without explicit authorization for a dedicated test tenant. Preserve confirmation, `-WhatIf`, the state ledger and cleanup safeguards. Do not expand the managed objects or tenant-wide exceptions without approval.
 - Use synthetic data for development. Never commit or share tenant workbooks, offline exports, state files, expected results, credentials or unredacted logs. See [SECURITY.md](SECURITY.md).
 
 ## Audit design
@@ -42,11 +42,11 @@ These instructions apply to the whole repository. See [README.md](README.md) for
 For script changes, parse all three entry points with `[System.Management.Automation.Language.Parser]::ParseFile`. Run the relevant offline tests and require zero analyzer findings:
 
 ```powershell
-pwsh -NoProfile -File .\tests\ModuleInstallation.Tests.ps1
-pwsh -NoProfile -File .\tests\AuditPerformance.Tests.ps1
+pwsh -NoProfile -File .\development\ModuleInstallation.Tests.ps1
+pwsh -NoProfile -File .\development\AuditPerformance.Tests.ps1
 Invoke-ScriptAnalyzer -Path . -Settings .\PSScriptAnalyzerSettings.psd1
 ```
 
 Test changed helpers under StrictMode with representative SDK, REST hashtable and Azure Resource Manager object shapes. For performance changes, verify request counts and output contents, not elapsed time alone. Include empty results, pagination, overlapping groups and partial failures.
 
-For authorized live validation, follow the [test workflow](README.md#development-and-testing): require setup exit code 0, run the exact audit command it prints, then run `Test-AuditReport.ps1`. All non-optional checks must pass. State explicitly when live validation was not run.
+For authorized live validation, follow the [development test workflow](development/README.md): require setup exit code 0, run the exact audit command it prints, then run `development/Test-AuditReport.ps1`. All non-optional checks must pass. State explicitly when live validation was not run.

@@ -52,9 +52,6 @@ Directory (tenant) ID, for app sign-in.
 .PARAMETER CertificateThumbprint
 Thumbprint of the app's certificate (with private key) in Cert:\CurrentUser\My or Cert:\LocalMachine\My.
 
-.PARAMETER InstallMissingModules
-Retained for compatibility. Missing modules are installed automatically for the current user.
-
 .EXAMPLE
 pwsh -NoProfile -File .\Invoke-PrivilegedAccessAudit.ps1
 
@@ -69,16 +66,7 @@ pwsh -NoProfile -File .\Invoke-PrivilegedAccessAudit.ps1 -ClientId '<application
 Unattended run as an app registration with a certificate.
 
 .NOTES
-See CHANGELOG.md for version history.
-
-References:
-https://security.googlecloudcommunity.com/community-blog-42/whitepaper-securing-identities-in-the-microsoft-cloud-6077
-https://cloud.google.com/blog/topics/threat-intelligence/abusing-intune-permissions-entra-id-environments
-https://www.microsoft.com/en-us/security/blog/2023/12/05/microsoft-incident-response-lessons-on-preventing-cloud-identity-compromise/
-https://github.com/cisagov/ScubaGear/blob/main/PowerShell/ScubaGear/baselines/aad.md
-https://www.trustedsec.com/blog/managing-privileged-roles-in-microsoft-entra-id-a-pragmatic-approach
-https://attack.mitre.org/techniques/T1098/
-https://github.com/nicolonsky/ConditionalAccessDocumentation (Conditional Access documentation logic adapted; MIT licence, see THIRD-PARTY-NOTICES.md)
+See README.md for permissions, references and attribution, and CHANGELOG.md for version history.
 
 .LINK
 https://github.com/JeremyFinney-lgtm/Entra-Privileged-Access-Audit
@@ -94,11 +82,31 @@ param(
     [string]$ClientId = '',
     [string]$TenantId = '',
     [string]$CertificateThumbprint = '',
-    [switch]$InstallMissingModules,
     [switch]$ExportConditionalAccess,
     [switch]$PerformanceDiagnostics
 )
-$ScriptName, $ScriptVersion = 'Invoke-PrivilegedAccessAudit.ps1', '16.62'
+
+# Required Microsoft Graph permissions. All are read-only.
+# Directory.Read.All covers users, groups, applications, service principals, organization and SKU reads.
+# Policy.Read.All covers Conditional Access and named locations.
+# PIM-for-Groups requires its own AzureADGroup policy and schedule permissions.
+$RequiredGraphScopes = @(
+    'RoleManagement.Read.Directory'
+    'RoleManagementPolicy.Read.AzureADGroup'
+    'PrivilegedEligibilitySchedule.Read.AzureADGroup'
+    'PrivilegedAssignmentSchedule.Read.AzureADGroup'
+    'EntitlementManagement.Read.All'
+    'AuditLog.Read.All'
+    'Directory.Read.All'
+    'Policy.Read.All'
+)
+
+# Broader permissions accepted instead of the corresponding required permission.
+$BroaderGraphScopes = @{
+    'RoleManagement.Read.Directory' = 'RoleManagement.Read.All'
+}
+
+$ScriptName, $ScriptVersion = 'Invoke-PrivilegedAccessAudit.ps1', '16.68'
 Write-Host "Running $ScriptName version $ScriptVersion" -ForegroundColor Cyan
 $UseAppAuth = [bool]($ClientId -or $TenantId -or $CertificateThumbprint)
 if ($UseAppAuth) {
@@ -115,23 +123,6 @@ if ($ServiceAccountPrefix) { Write-Host "ServiceAccountPrefix: '$ServiceAccountP
 $BreakGlassUpn = @($BreakGlassUpn | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 if ($BreakGlassUpn.Count) { Write-Host "BreakGlassUpn: $($BreakGlassUpn -join ', ')" -ForegroundColor Cyan }
 Write-Host "Azure sweep: $(if ($AzureSubscriptionId) { "subscription $AzureSubscriptionId only" } else { 'all management groups + all enabled subscriptions' })" -ForegroundColor Cyan
-# RoleManagementPolicy.Read.AzureADGroup is required for group-scoped roleManagementPolicyAssignments (PIM for Groups policy); the .Directory scopes only cover Entra role policies. PrivilegedAssignmentSchedule.Read.AzureADGroup is required for ACTIVE PIM-for-Groups membership; without it that column silently stays blank.
-# ca-offline-export.json needs Directory.Read.All (directoryObjects) and Policy.Read.All (named locations, authentication strengths).
-$RequiredGraphScopes = @(
-    'RoleManagement.Read.Directory', 'RoleManagementPolicy.Read.AzureADGroup', 'Group.Read.All',
-    'PrivilegedEligibilitySchedule.Read.AzureADGroup', 'PrivilegedAssignmentSchedule.Read.AzureADGroup',
-    'User.Read.All', 'EntitlementManagement.Read.All', 'AuditLog.Read.All', 'Policy.Read.ConditionalAccess',
-    'Application.Read.All', 'Organization.Read.All', 'Directory.Read.All', 'Policy.Read.All'
-)
-# A broader permission that covers every call the report makes with the required scope (app registrations often hold these instead).
-$BroaderGraphScopes = @{
-    'User.Read.All'                 = 'Directory.Read.All'
-    'Group.Read.All'                = 'Directory.Read.All'
-    'Application.Read.All'          = 'Directory.Read.All'
-    'Organization.Read.All'         = 'Directory.Read.All'
-    'RoleManagement.Read.Directory' = 'RoleManagement.Read.All'
-    'Policy.Read.ConditionalAccess' = 'Policy.Read.All'
-}
 $VersionSlug = ($ScriptVersion -replace '\.', '_')
 $RunStartUtc = (Get-Date).ToUniversalTime()
 $runClock = [Diagnostics.Stopwatch]::StartNew()
@@ -214,8 +205,19 @@ $AzurePolicyRoleIds = [ordered]@{
     'b24988ac-6180-42a0-ab88-20f7382dd24c' = 'Contributor'
 }
 $UserAccessAdministratorRoleId = '18d7d88d-d35e-4fb5-a5c3-7773c20a72d9'
-# ADMIN-LICENSED: user service plans that give a mailbox or productivity apps (CIS 1.1.4, Maester MT.1028); Entra ID P1/P2 alone passes.
-$ProductivityServicePlanPattern = '^(EXCHANGE_S_(STANDARD|ENTERPRISE|DESKLESS)|EXCHANGE_[BL]_STANDARD|SHAREPOINT|ONEDRIVE|TEAMS1$|MCOSTANDARD|OFFICESUBSCRIPTION|OFFICE_BUSINESS)'
+# License checks use enabled assignedPlans, so bundled licences are treated the same as standalone licences.
+$EntraP2ServicePlanId = 'eec0eb4f-6444-4f95-aba0-50c24d67f998'
+$MailboxServicePlanNames = @{
+    'efb87545-963c-4e0d-99df-69c6916d9eb0' = 'EXCHANGE_S_ENTERPRISE'
+    '8c3069c0-ccdb-44be-ab77-986203a67df2' = 'EXCHANGE_S_ENTERPRISE_GOV'
+    '9aaf7827-d63c-4b61-89c3-182f06f82e5c' = 'EXCHANGE_S_STANDARD'
+    'e9b4930a-925f-45e2-ac2a-3f7788ca6fdd' = 'EXCHANGE_S_STANDARD_GOV'
+    'fc52cc4b-ed7d-472d-bbe7-b081c23ecc56' = 'EXCHANGE_S_STANDARD_MIDMARKET'
+    '4a82b400-a79f-41a4-b4e2-e94f5787b113' = 'EXCHANGE_S_DESKLESS'
+    '88f4d7ef-a73b-4246-8047-516022144c9f' = 'EXCHANGE_S_DESKLESS_GOV'
+    '1126bef5-da20-4f07-b45e-ad25d2581aa8' = 'EXCHANGE_S_ESSENTIALS'
+    '90927877-dcff-4af6-b346-2332c0b15bb7' = 'EXCHANGE_B_STANDARD'
+}
 # methodsRegistered values that are phishing-resistant: the ZTA 21782 list, plus fido2SecurityKey (the older name for FIDO2 keys) and
 # passKeyDeviceBoundWindowsHello (a device-bound passkey in Windows Hello).
 $PhishingResistantMethods = @('passKeyDeviceBound', 'passKeyDeviceBoundAuthenticator', 'passKeyDeviceBoundWindowsHello', 'windowsHelloForBusiness', 'fido2SecurityKey')
@@ -246,6 +248,7 @@ $FindingReferences = @{
     'ENTRA-GROUP-ACTIVE-NO-PIMGROUPS' = 'CIS 5.3.1; ZTA 21815, 21816; MT.1031; CISA MS.AAD.7.4'
     'ENTRA-USER-DIRECT-ACTIVE'        = 'CIS 5.3.1; ZTA 21815, 21816; MT.1031; CISA MS.AAD.7.4, 7.5'
     'PIMGROUP-PERMANENT-MEMBERS'      = 'CIS 5.3.1; ZTA 21815'
+    'GROUP-CA-NOT-PROTECTED'          = 'ZTA 21832; MT.1035'
     'TIER0-PIM-PERMANENT-ACTIVE'      = 'CIS 5.3.1; ZTA 21815; CISA MS.AAD.7.4'
     'TIER0-PIM-APPROVAL'              = 'CIS 5.3.4, 5.3.5; ZTA 21817; CISA MS.AAD.7.6'
     'TIER0-PIM-NOTIFICATIONS'         = 'ZTA 21819, 21820, 21899; CISA MS.AAD.7.7, 7.8, 7.9'
@@ -253,6 +256,7 @@ $FindingReferences = @{
     'ROLE-TIER-UNCLASSIFIED'          = 'CIS 5.3.1; ZTA 21815, 21816'
     'ADMIN-SYNCED'                    = 'CIS 1.1.1; ZTA 21814; MT.1026, MT.1081; CISA MS.AAD.7.3'
     'ADMIN-LICENSED'                  = 'CIS 1.1.4; MT.1028'
+    'ADMIN-NO-ENTRA-P2'               = 'CIS 5.2.2.6, 5.2.2.7; ZTA 21797, 21799; MT.1012, MT.1013'
     'ADMIN-INACTIVE'                  = 'ZTA 21854; MT.1029'
     'ADMIN-DISABLED'                  = 'ZTA 21854; MT.1029'
     'ADMIN-GUEST'                     = 'ZTA 22128; MT.1025'
@@ -267,6 +271,7 @@ $FindingReferences = @{
     'AZ-TIER0-STANDING'               = 'ZTA 21788'
     'SP-ENTRA-ROLE'                   = 'CIS 5.3.1; ZTA 21836; MT.1027, MT.1207, MT.1209'
     'SP-AZURE-TIER0'                  = 'ZTA 21836'
+    'SP-PRIVILEGED-INACTIVE'          = 'ZTA 21770, 21771; MT.1079'
     'SP-GRAPH-TIER0'                  = 'MT.1050, MT.1223'
     'SP-GRAPH-HIGH-RISK'              = 'MT.1051, MT.1223'
     'SP-PRIVILEGED-SECRET'            = 'CIS 5.1.5.3; ZTA 21772; MT.1027'
@@ -419,6 +424,20 @@ function Get-PropertyValue {
     }
     $Object.PSObject.Properties[$PropertyName]?.Value
 }
+function Test-PropertyPresent {
+    param(
+        $Object,
+        [string]$PropertyName
+    )
+    if ($null -eq $Object) { return $false }
+    if ($Object -is [System.Collections.IDictionary]) {
+        foreach ($key in $Object.Keys) {
+            if ([string]$key -ieq $PropertyName) { return $true }
+        }
+        return $false
+    }
+    $null -ne $Object.PSObject.Properties[$PropertyName]
+}
 function Get-NestedProp {
     param(
         $Object,
@@ -519,6 +538,11 @@ $ReportAccount = if ($UseAppAuth) {
 } else { [string](Get-MgContext).Account }
 if (-not $OutputPath) {
     $OutputPath = ".\PrivilegedAccessAudit_$($ReportTenantName -replace '[^A-Za-z0-9.-]', '_')_$($RunStartUtc.ToString('yyyyMMdd-HHmm'))_v$VersionSlug.xlsx"
+    $outputStem = [System.IO.Path]::GetFileNameWithoutExtension($OutputPath)
+    $outputDirectory = [System.IO.Path]::GetDirectoryName($OutputPath)
+    for ($suffix = 2; Test-Path -LiteralPath $OutputPath; $suffix++) {
+        $OutputPath = [System.IO.Path]::Combine($outputDirectory, "${outputStem}-$suffix.xlsx")
+    }
 }
 Write-Host "Output: $OutputPath" -ForegroundColor Cyan
 Import-Module -Name $AzureModules -ErrorAction Stop  # Az last: Graph assemblies are already bound by this point
@@ -650,7 +674,8 @@ function Get-AzRestCollection {
     param(
         [Parameter(Mandatory)][string]$Uri,
         [string]$Activity = 'Azure query',
-        [switch]$Quiet
+        [switch]$Quiet,
+        [switch]$ThrowOnFailure
     )
     $all = [System.Collections.Generic.List[object]]::new()
     $token = Get-ArmToken
@@ -661,6 +686,7 @@ function Get-AzRestCollection {
                 Invoke-RestMethod -Method GET -Uri $next -Headers @{ Authorization = "Bearer $token" } -ErrorAction Stop
             }
         } catch {
+            if ($ThrowOnFailure) { throw }
             Write-CollectionFailure "$Activity failed: $($_.Exception.Message)"
             break
         }
@@ -977,7 +1003,63 @@ function Set-GroupDetail {
     $script:groupDetailCache[$id] = [pscustomobject]@{
         Name = Coalesce $Group.DisplayName $id
         RoleAssignable = $(if (Get-PropertyValue $Group 'isAssignableToRole') { 'Yes' } else { 'No' })
+        ManagementRestricted = 'Unknown'
     }
+}
+function Set-GroupProtectionDetail {
+    param($Group)
+    $id = [string](Coalesce (Get-PropertyValue $Group 'id') (Get-PropertyValue $Group 'Id'))
+    if (-not $id) { return }
+    $name = [string](Coalesce (Get-PropertyValue $Group 'displayName') (Get-PropertyValue $Group 'DisplayName') $id)
+    $roleAssignable = if (-not (Test-PropertyPresent $Group 'isAssignableToRole')) {
+        'Unknown'
+    } elseif ((Get-PropertyValue $Group 'isAssignableToRole') -eq $true) {
+        'Yes'
+    } else {
+        'No'
+    }
+    $managementRestricted = if (-not (Test-PropertyPresent $Group 'isManagementRestricted')) {
+        'Unknown'
+    } elseif ((Get-PropertyValue $Group 'isManagementRestricted') -eq $true) {
+        'Yes'
+    } else {
+        'No'
+    }
+    $script:groupDetailCache[$id] = [pscustomobject]@{
+        Name                 = $name
+        RoleAssignable       = $roleAssignable
+        ManagementRestricted = $managementRestricted
+    }
+}
+function Read-GroupProtectionData {
+    param([string[]]$GroupIds)
+    $ids = @($GroupIds | Where-Object { $_ } | Sort-Object -Unique)
+    $requests = @(foreach ($id in $ids) {
+            @{ Key = $id; Url = "/groups/${id}?`$select=id,displayName,isAssignableToRole,isManagementRestricted" }
+        })
+    $responses = Get-GraphBatchResponseMap -RequestItems $requests -ApiVersion beta -Activity 'Group management protection'
+    foreach ($id in $ids) {
+        $response = if ($responses.ContainsKey($id)) { $responses[$id] } else { $null }
+        if ($response -and [int](Get-PropertyValue $response 'status') -eq 200) {
+            Set-GroupProtectionDetail (Get-PropertyValue $response 'body')
+        } elseif (-not $script:groupDetailCache.ContainsKey($id)) {
+            $script:groupDetailCache[$id] = [pscustomobject]@{
+                Name = $id
+                RoleAssignable = 'Unknown'
+                ManagementRestricted = 'Unknown'
+            }
+        }
+        if ((Get-GroupProtectionStatus -GroupId $id) -eq 'Unknown') {
+            Write-CollectionFailure "Group $id management protection could not be determined; isAssignableToRole or isManagementRestricted was unavailable."
+        }
+    }
+}
+function Get-GroupProtectionStatus {
+    param([Parameter(Mandatory)][string]$GroupId)
+    $detail = Get-GroupDetail -GroupId $GroupId
+    if ($detail.RoleAssignable -eq 'Yes' -or $detail.ManagementRestricted -eq 'Yes') { return 'Protected' }
+    if ($detail.RoleAssignable -eq 'No' -and $detail.ManagementRestricted -eq 'No') { return 'Unprotected' }
+    'Unknown'
 }
 function Test-GroupIsDynamic {
     param([Parameter(Mandatory)][string]$GroupId)
@@ -1066,7 +1148,9 @@ function Read-GroupPim {
                         Add-UniqueMapValue -Map $script:groupEligibleOwners -Key $id -Value $principalId
                     } elseif (-not $entry['accessId'] -or $entry.accessId -eq 'member') {
                         $script:pimGroupEnabledCache[$id] = $true
-                        if ((Get-PrincipalType $entry) -ne 'group') {
+                        if ((Get-PrincipalType $entry) -eq 'group') {
+                            Add-UniqueMapValue -Map $script:groupPimEligibleGroupMap -Key $id -Value $principalId
+                        } else {
                             Add-UniqueMapValue -Map $script:groupPimEligibleMemberMap -Key $id -Value $principalId
                         }
                     }
@@ -1267,9 +1351,13 @@ function Get-PimGroupPolicyDetail {
                         $out.JustificationRequired = if (($enabledRules -join ',') -match 'Justification') { 'Yes' } else { 'No' }
                     }
                 } else {
-                    Write-Warning "PIM policy rules could not be read for group ${GroupId}: Max activation / Justification left blank rather than guessed."
+                    Write-CollectionFailure "PIM policy rules could not be read for group ${GroupId}: Max activation / Justification left blank rather than guessed."
                 }
+            } else {
+                Write-CollectionFailure "PIM policy rules could not be read for group ${GroupId}: the member policy ID was missing."
             }
+        } else {
+            Write-CollectionFailure "PIM policy assignment could not be read for group ${GroupId}."
         }
     }
     $script:pimGroupPolicyCache[$GroupId] = $out
@@ -1554,7 +1642,7 @@ function Add-Finding {
 function Get-GroupDetail {
     param([Parameter(Mandatory)][string]$GroupId)
     if ($script:groupDetailCache.ContainsKey($GroupId)) { return $script:groupDetailCache[$GroupId] }
-    [PSCustomObject]@{ Name = $GroupId; RoleAssignable = 'Unknown' }
+    [PSCustomObject]@{ Name = $GroupId; RoleAssignable = 'Unknown'; ManagementRestricted = 'Unknown' }
 }
 function Get-OwnerLabel {
     param(
@@ -1662,8 +1750,18 @@ function Add-GroupNestedFinding {
 # An activated PIM role ALSO materialises in roleAssignments, so a pair already proven PIM is not permanent.
 function Get-AzurePermanentPairs {
     param([Parameter(Mandatory)]$Access)
-    $pim = [System.Collections.Generic.HashSet[string]]::new([string[]]@(@($Access.Active) + @($Access.Eligible)), [System.StringComparer]::OrdinalIgnoreCase)
-    @($Access.Permanent | Sort-Object -Unique | Where-Object { -not $pim.Contains($_) })
+    $records = @(Get-PropertyValue $Access 'PermanentRecords')
+    if ($records.Count) {
+        $pimOrigins = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($id in @(Get-PropertyValue $Access 'PimOriginAssignmentIds')) {
+            if ($id) { $null = $pimOrigins.Add([string]$id) }
+        }
+        return @($records | Where-Object {
+                $assignmentId = [string](Get-PropertyValue $_ 'AssignmentId')
+                -not $assignmentId -or -not $pimOrigins.Contains($assignmentId)
+            } | ForEach-Object { [string](Get-PropertyValue $_ 'Pair') } | Where-Object { $_ } | Sort-Object -Unique)
+    }
+    @($Access.Permanent | Sort-Object -Unique)
 }
 # Transitive members minus time-bound active members = members who never have to activate.
 function Get-PermanentGroupMembers {
@@ -1723,13 +1821,28 @@ function Set-SheetWidths {
     }
     Set-ExcelRange -Worksheet $Worksheet -Range $Worksheet.Dimension.Address -WrapText
 }
+function Hide-EmptyColumns {
+    param([Parameter(Mandatory)]$Worksheet)
+    if ($null -eq $Worksheet.Dimension) { return }
+    for ($columnIndex = 1; $columnIndex -le $Worksheet.Dimension.Columns; $columnIndex++) {
+        $hasData = $false
+        for ($rowIndex = 2; $rowIndex -le $Worksheet.Dimension.Rows; $rowIndex++) {
+            $value = $Worksheet.Cells[$rowIndex, $columnIndex].Value
+            if ($null -ne $value -and -not ($value -is [string] -and [string]::IsNullOrWhiteSpace($value))) {
+                $hasData = $true
+                break
+            }
+        }
+        if (-not $hasData) { $Worksheet.Column($columnIndex).Hidden = $true }
+    }
+}
 $IssueWidths = @(20, 30, 20, 30, 10, 10, 10, 20, 50, 50, 40, 60, 14, 50, 30, 50, 40, 16)
 $NoMfaWidths = @(20, 30, 20, 30, 10, 10, 10, 20, 50, 50, 40, 60, 14, 50, 30, 50)
 $Tier0Widths = @(35, 20, 14, 14, 70, 70)
 $PimGroupWidths = @(45, 38, 12, 12, 14, 14, 14, 45, 45, 45, 45, 40, 40, 40, 70, 45, 45)
 $AzureGroupWidths = @(45, 38, 12, 12, 14, 14, 14, 45, 45, 45, 45, 40, 40, 40, 70, 40, 40, 14, 60, 50, 50, 50)
 $AzurePolicyWidths = @(60, 30, 14, 12, 12, 12, 20, 20, 90, 70)
-$WorkloadWidths = @(40, 38, 38, 16, 22, 60, 60, 45, 40, 14, 14, 12, 40, 40, 70)
+$WorkloadWidths = @(40, 38, 38, 16, 22, 60, 60, 45, 18, 40, 14, 14, 12, 40, 40, 70)
 $FindingWidths = @(32, 10, 16, 45, 90, 60, 40)
 function Get-UserReportLabel {
     param([Parameter(Mandatory)][string]$UserId)
@@ -1862,7 +1975,7 @@ function Build-ConditionalAccessRows {
             if ($id) { $roleMap[$id] = [string](Coalesce (Get-PropertyValue $t 'displayName') $id) }
         }
     } catch {
-        Write-Warning "CA role templates failed: $($_.Exception.Message)"
+        Write-CollectionFailure "CA role templates failed: $($_.Exception.Message)"
     }
     $netMap = @{}
     try {
@@ -1949,7 +2062,7 @@ function Build-ConditionalAccessRows {
                     PolicyGuid                                = Get-PropertyValue $p 'id'
                 })
         } catch {
-            Write-Warning "CA policy '$(Get-PropertyValue $p 'displayName')' failed: $($_.Exception.Message)"
+            Write-CollectionFailure "CA policy '$(Get-PropertyValue $p 'displayName')' failed: $($_.Exception.Message)"
         }
     }
     @($rows.ToArray())
@@ -2114,7 +2227,8 @@ $groupPimPath = '/identityGovernance/privilegedAccess/group'
 $script:groupEligibleOwners = @{}
 $script:standingGroupUsers = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 # Group-to-role split (group sheets), PIM-for-Groups eligible members, CA exclusion map, CA display-name cache
-$script:groupActiveRoleMap, $script:groupEligibleRoleMap, $script:groupPimEligibleMemberMap = @{}, @{}, @{}
+$script:groupActiveRoleMap, $script:groupEligibleRoleMap = @{}, @{}
+$script:groupPimEligibleMemberMap, $script:groupPimEligibleGroupMap = @{}, @{}
 $script:userCaExclusionMap, $script:caCache = @{}, @{}
 # Caches shared by the Entra Groups and Azure Groups sheets (both ask about the same groups)
 $script:groupMemberUpnCache, $script:pimGroupPolicyCache, $script:pimGroupEnabledCache, $script:groupIsDynamicCache = @{}, @{}, @{}, @{}
@@ -2126,7 +2240,6 @@ $script:InactiveDaysThreshold = $InactiveDaysThreshold
 $script:NonRetryableErrorPattern = $NonRetryableErrorPattern
 $script:noMfaUserIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 $bulkUserLookup, $skuNameMap = @{}, @{}
-$skuProductivityPlans = @{}
 $totalRolesReturned, $totalPrefixGroupsAdded = 0, 0
 $groupFailures = [System.Collections.Generic.List[string]]::new()
 $azureRoleNameById, $azureGroupAccessMap, $azureUserAccessMap = @{}, @{}, @{}
@@ -2145,7 +2258,7 @@ $script:findingKeys = [System.Collections.Generic.HashSet[string]]::new([System.
 Start-AuditPhase '0 - Bulk user inventory'
 Write-Host "`nPhase 0 - Bulk user fetch + SKU name resolution" -ForegroundColor Cyan
 $upnToUserId = @{}
-$bulkUsers = Get-GraphCollection -Uri 'https://graph.microsoft.com/beta/users?$select=id,displayName,userPrincipalName,userType,companyName,accountEnabled,onPremisesSyncEnabled,signInActivity,assignedLicenses&$top=999' -Activity 'Bulk user inventory'
+$bulkUsers = Get-GraphCollection -Uri 'https://graph.microsoft.com/beta/users?$select=id,displayName,userPrincipalName,userType,companyName,accountEnabled,onPremisesSyncEnabled,signInActivity,assignedLicenses,assignedPlans&$top=999' -Activity 'Bulk user inventory'
 foreach ($u in $bulkUsers) {
     $id = [string]$u['id']
     if ($id) {
@@ -2189,13 +2302,6 @@ foreach ($s in $subscribedSkus) {
     $sid = [string](Get-PropertyValue $s 'skuId')
     $sn = [string](Get-PropertyValue $s 'skuPartNumber')
     if ($sid -and $sn) { $skuNameMap[$sid] = $sn }
-    if ($sid) {
-        $skuProductivityPlans[$sid] = @(Get-PropertyValue $s 'servicePlans' | Where-Object {
-                ([string](Get-PropertyValue $_ 'servicePlanName')) -match $ProductivityServicePlanPattern -and ([string](Get-PropertyValue $_ 'appliesTo')) -ine 'Company'
-            } | ForEach-Object {
-                [PSCustomObject]@{ Id = [string](Get-PropertyValue $_ 'servicePlanId'); Name = [string](Get-PropertyValue $_ 'servicePlanName') }
-            })
-    }
 }
 Write-Host "Tenant SKUs loaded: $($skuNameMap.Count)" -ForegroundColor Green
 # === Phase 0B: users without MFA registration (No-MFA sheet seed) ===
@@ -2231,7 +2337,7 @@ try {
     }
     Write-Host "Auth context references loaded: $($authContextMap.Count)" -ForegroundColor Green
 } catch {
-    Write-Warning "Auth context lookup failed: $($_.Exception.Message)"
+    Write-CollectionFailure "Auth context lookup failed: $($_.Exception.Message)"
 }
 # === Phase 1: role defs + policies + active/eligible PIM assignments ===
 Start-AuditPhase '1 - Role configuration'
@@ -2254,7 +2360,7 @@ try {
         if ($rid -and $null -ne $flag) { $rolePrivilegedById[$rid] = [bool]$flag }
     }
 } catch {
-    Write-Warning "Role privileged-flag lookup failed: $($_.Exception.Message)"
+    Write-CollectionFailure "Role privileged-flag lookup failed: $($_.Exception.Message)"
 }
 $policies = @(Invoke-WithRetry -Description 'Policy assignments'           -Operation {
         Get-MgPolicyRoleManagementPolicyAssignment -Filter "scopeId eq '/' and scopeType eq 'DirectoryRole'" -ExpandProperty "policy(`$expand=rules)" -All -ErrorAction Stop
@@ -2308,7 +2414,7 @@ $ColAccountEnabled = 'Account Enabled - (disabled accounts should be offboarded)
 $ColLastSignIn = "LastSignInDateTime - (accounts not used in $InactiveDaysThreshold days should be removed from PIM)"
 $ColCompany = 'Company'
 $ColManagerEmail = 'Manager Email'
-$ColLicenseAssigned = 'Licenses Assigned - (admin accounts should not be assigned licenses, is this a separate admin account?)'
+$ColLicenseAssigned = 'Licenses Assigned - (privileged accounts need Entra P2 and no mailbox service plan)'
 $ColGroups = 'Role-granting groups'
 $ColPrefixGroups = 'Prefix groups (no role) - (found by -NamingPrefix; hold no Entra or Azure role)'
 $ColOtherGroups = 'Other Groups - (group memberships not listed in the two group columns)'
@@ -2579,6 +2685,25 @@ else {
 # === Phase 2A: Azure RBAC + PIM for Azure resources sweep (group AND user principals) ===
 # Runs before enrichment so users whose only privilege is in Azure still reach the admin sheets. Every management group and enabled subscription is read (or just -AzureSubscriptionId); each scope also returns resource-group and resource-level assignments beneath it.
 # ARM roleAssignmentScheduleInstances returns PERMANENT assignments too, and an activated PIM role ALSO materialises in roleAssignments. Only an OPEN-ENDED 'Assigned' row (no endDateTime) is permanent RBAC; admin-assigned TIME-BOUND actives are PIM.
+function ConvertTo-UtcDateTime {
+    param($Value)
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    if ($Value -is [datetimeoffset]) { return $Value.UtcDateTime }
+    $parsed = [datetime]::MinValue
+    if ($Value -and [datetime]::TryParse([string]$Value, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal', [ref]$parsed)) { return $parsed }
+    $null
+}
+function Test-CurrentAzureSchedule {
+    param($Properties, [ValidateSet('Eligible', 'Active')][string]$Kind)
+    $status = [string](Get-PropertyValue $Properties 'status')
+    if ($status -and $status -notin 'Accepted', 'Granted', 'Provisioned') { return $false }
+    $now = (Get-Date).ToUniversalTime()
+    $start = ConvertTo-UtcDateTime (Get-PropertyValue $Properties 'startDateTime')
+    $end = ConvertTo-UtcDateTime (Get-PropertyValue $Properties 'endDateTime')
+    if ($start -and $start -gt $now) { return $false }
+    if ($end -and $end -le $now) { return $false }
+    $true
+}
 function Add-AzureAccess {
     param(
         [Parameter(Mandatory)]$Item,
@@ -2589,6 +2714,7 @@ function Add-AzureAccess {
     if (-not $props) { return }
     $id = [string](Get-PropertyValue $props 'principalId')
     if (-not $id) { return }
+    if ($Kind -in 'Eligible', 'Active' -and -not (Test-CurrentAzureSchedule -Properties $props -Kind $Kind)) { return }
     if ($Kind -eq 'Active' -and ([string](Get-PropertyValue $props 'assignmentType')) -ieq 'Assigned' -and -not (Get-PropertyValue $props 'endDateTime')) { return }
     $assignmentId = [string](Get-PropertyValue $Item 'id')
     if (-not $Resolved -and $assignmentId -and -not $script:azureSeenAssignmentIds.Add("${Kind}|$assignmentId")) { return }  # the same assignment is returned again when a parent scope is queried
@@ -2613,6 +2739,8 @@ function Add-AzureAccess {
             Scopes     = [System.Collections.Generic.List[string]]::new()
             Privileged = [System.Collections.Generic.List[string]]::new()
             Activated  = [System.Collections.Generic.List[string]]::new()
+            PermanentRecords = [System.Collections.Generic.List[object]]::new()
+            PimOriginAssignmentIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
         }
     }
     $rid = (([string](Get-PropertyValue $props 'roleDefinitionId')) -split '/')[-1]
@@ -2620,6 +2748,12 @@ function Add-AzureAccess {
     $scope = [string](Coalesce (Get-PropertyValue $props 'scope') (Get-PropertyValue $Item 'id'))
     $pair = "$role @ $scope"
     $null = $target[$id].$Kind.Add($pair)
+    if ($Kind -eq 'Permanent') {
+        $null = $target[$id].PermanentRecords.Add([PSCustomObject]@{ Pair = $pair; AssignmentId = $assignmentId })
+    } else {
+        $originId = [string](Get-PropertyValue $props 'originRoleAssignmentId')
+        if ($originId) { $null = $target[$id].PimOriginAssignmentIds.Add($originId) }
+    }
     if ($Kind -eq 'Active' -and ([string](Get-PropertyValue $props 'assignmentType')) -ieq 'Activated') { $null = $target[$id].Activated.Add($pair) }
     $null = $target[$id].Scopes.Add($scope)
     if ($AzurePrivilegedRoleArray -contains $role) { $null = $target[$id].Privileged.Add($pair) }
@@ -2786,19 +2920,21 @@ try {
     Assert-AzureReady -TenantId $azTenantId -SubscriptionId $AzureSubscriptionId
     Update-AzConfig -DisplayBreakingChangeWarning $false -Scope Process -WarningAction SilentlyContinue | Out-Null  # silence Az upcoming-breaking-change noise, this session only
     $azScopes = [System.Collections.Generic.List[string]]::new()
-    try {
-        foreach ($mg in @(Get-AzManagementGroup -ErrorAction Stop)) {
-            $mgName = [string](Get-PropertyValue $mg 'Name')
-            if ($mgName) { $null = $azScopes.Add("/providers/Microsoft.Management/managementGroups/$mgName") }
+    if (-not $AzureSubscriptionId) {
+        try {
+            foreach ($mg in @(Get-AzManagementGroup -ErrorAction Stop)) {
+                $mgName = [string](Get-PropertyValue $mg 'Name')
+                if ($mgName) { $null = $azScopes.Add("/providers/Microsoft.Management/managementGroups/$mgName") }
+            }
+        } catch {
+            Write-CollectionFailure "Management group enumeration failed (management-group scopes skipped): $($_.Exception.Message)"
         }
-    } catch {
-        Write-Warning "Management group enumeration failed (management-group scopes skipped): $($_.Exception.Message)"
     }
     $subIds = if ($AzureSubscriptionId) { @($AzureSubscriptionId) } else {
         try {
             @(Get-AzSubscription -TenantId $azTenantId -ErrorAction Stop | Where-Object { [string]$_.State -eq 'Enabled' } | ForEach-Object { [string]$_.Id })
         } catch {
-            Write-Warning "Subscription enumeration failed: $($_.Exception.Message)"
+            Write-CollectionFailure "Subscription enumeration failed: $($_.Exception.Message)"
             @()
         }
     }
@@ -2808,6 +2944,7 @@ try {
     Write-Host "Azure scopes to sweep: $($azScopes.Count) ($(@($azScopes | Where-Object { $_ -like '/subscriptions/*' }).Count) subscription(s), $(@($azScopes | Where-Object { $_ -like '/providers/*' }).Count) management group(s))" -ForegroundColor Green
     if (-not $azScopes.Count) {
         $azureSweepError = 'No management groups or subscriptions could be enumerated - check the account has at least Reader at a management group or subscription.'
+        Write-CollectionFailure "Azure scope discovery failed: $azureSweepError"
     }
     $scopeTotal = $azScopes.Count
     for ($si = 0; $si -lt $scopeTotal; $si++) {
@@ -2847,11 +2984,9 @@ try {
     Write-Progress -Id 30 -Activity 'Azure RBAC/PIM sweep' -Completed
     # Root scope (/) is readable only with elevated access; elevation grants User Access Administrator there.
     try {
-        $rootResp = Invoke-WithRetry -Service ARM -Description 'Root role assignments' -Operation {
-            Invoke-RestMethod -Method GET -Uri 'https://management.azure.com/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter=atScope()' -Headers @{ Authorization = "Bearer $(Get-ArmToken)" } -ErrorAction Stop
-        }
+        $rootItems = @(Get-AzRestCollection -Uri 'https://management.azure.com/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter=atScope()' -Activity 'Root role assignments' -Quiet -ThrowOnFailure)
         $rootUaa = 0
-        foreach ($item in @(Get-PropertyValue $rootResp 'value' | Where-Object { $_ })) {
+        foreach ($item in $rootItems) {
             $props = Get-PropertyValue $item 'properties'
             if ([string](Get-PropertyValue $props 'scope') -ne '/') { continue }
             Add-AzureAccess -Item $item -Kind 'Permanent'
@@ -2974,14 +3109,6 @@ function Get-WorkloadEntraRoles {
     }
     $map
 }
-function ConvertTo-UtcDateTime {
-    param($Value)
-    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
-    if ($Value -is [datetimeoffset]) { return $Value.UtcDateTime }
-    $parsed = [datetime]::MinValue
-    if ($Value -and [datetime]::TryParse([string]$Value, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]'AdjustToUniversal, AssumeUniversal', [ref]$parsed)) { return $parsed }
-    $null
-}
 # A SAML token-signing certificate (its Sign key, Verify key and key password share one customKeyIdentifier) signs tokens for users and is
 # not an app credential, so it is skipped.
 function Get-WorkloadCredentials {
@@ -3016,6 +3143,24 @@ function Format-CredentialCount {
             "${source}: $($counts -join ', ')"
         }) -join '; '
 }
+function Get-ServicePrincipalLastSignIn {
+    param($Activity)
+    if ($null -eq $Activity) { return $null }
+    $dates = [System.Collections.Generic.List[datetime]]::new()
+    $paths = @(
+        'lastSignInDateTime'
+        'lastSignInActivity.lastSignInDateTime'
+        'delegatedClientSignInActivity.lastSignInDateTime'
+        'delegatedResourceSignInActivity.lastSignInDateTime'
+        'applicationAuthenticationClientSignInActivity.lastSignInDateTime'
+        'applicationAuthenticationResourceSignInActivity.lastSignInDateTime'
+    )
+    foreach ($path in $paths) {
+        $parsed = ConvertTo-UtcDateTime (Get-Path $Activity $path)
+        if ($null -ne $parsed) { $dates.Add($parsed) }
+    }
+    if ($dates.Count) { @($dates | Sort-Object -Descending)[0] }
+}
 # ZTA 21774: a credential on a Microsoft first-party service principal lets whoever holds it authenticate as that Microsoft service in this tenant.
 function Get-FirstPartyCredentialIssue {
     param([Parameter(Mandatory)]$ServicePrincipal)
@@ -3038,7 +3183,8 @@ function Get-WorkloadIdentityRow {
         [string[]]$AzurePairs = @(),
         [string[]]$GraphPermissions = @(),
         [object[]]$AppOwners = @(),
-        [object[]]$SpOwners = @()
+        [object[]]$SpOwners = @(),
+        $SignInData = $null
     )
     $now = (Get-Date).ToUniversalTime()
     $spId = [string](Get-PropertyValue $ServicePrincipal 'id')
@@ -3053,6 +3199,8 @@ function Get-WorkloadIdentityRow {
     $SpOwners = @($SpOwners | Where-Object { $_ -and (Get-PropertyValue $_ 'id') })
     $appOwnerLabels = @($AppOwners | ForEach-Object { Get-OwnerLabel -Id ([string](Get-PropertyValue $_ 'id')) -Object $_ } | Sort-Object -Unique)
     $spOwnerLabels = @($SpOwners | ForEach-Object { Get-OwnerLabel -Id ([string](Get-PropertyValue $_ 'id')) -Object $_ } | Sort-Object -Unique)
+    $lastSignIn = if ((Get-PropertyValue $SignInData 'Readable') -eq $true) { Get-PropertyValue $SignInData 'LastSignIn' } else { $null }
+    $lastSignInDisplay = if ((Get-PropertyValue $SignInData 'Readable') -ne $true) { 'Unknown' } elseif ($lastSignIn) { $lastSignIn.ToString('yyyy-MM-dd') } else { 'Never' }
     $issues = [System.Collections.Generic.List[string]]::new()
     $add = {
         param(
@@ -3093,6 +3241,14 @@ function Get-WorkloadIdentityRow {
             & $add 'SP-GRAPH-HIGH-RISK' $(if ($graphIndirect.Count) { 'High' } else { 'Medium' }) "Service principal has high-risk Graph application permissions ($($parts -join '; '))." 'Remove permissions the app does not need. Scope mail and file access with RBAC for Applications in Exchange Online or Sites.Selected.'
         }
         $privileged = $issues.Count -gt 0
+        if ($privileged -and (Get-PropertyValue $SignInData 'Readable') -eq $true) {
+            $created = ConvertTo-UtcDateTime (Get-PropertyValue $ServicePrincipal 'createdDateTime')
+            $inactivityStart = if ($lastSignIn) { $lastSignIn } else { $created }
+            if ($inactivityStart -and $now.Subtract($inactivityStart).TotalDays -gt $InactiveDaysThreshold) {
+                $lastSignInText = if ($lastSignIn) { "last signed in $lastSignInDisplay" } else { "has no recorded sign-in and was created $($created.ToString('yyyy-MM-dd'))" }
+                & $add 'SP-PRIVILEGED-INACTIVE' 'Medium' "Privileged service principal $lastSignInText; no sign-in activity has been recorded for more than $InactiveDaysThreshold days." 'Remove access that is no longer used, disable the unused service principal, or confirm continued ownership and use. After remediation, verify that all remaining privileged assignments are required.'
+            }
+        }
         # Managed identity credentials are issued and rotated by Azure.
         if ($spType -ne 'ManagedIdentity') {
             $secrets = @($live | Where-Object { $_.Type -eq 'secret' })
@@ -3133,6 +3289,7 @@ function Get-WorkloadIdentityRow {
         'Entra roles - (tier, active or eligible, window, path)' = (@($EntraRoles | Where-Object { $_ } | ForEach-Object { "$($_.Role) ($($_.Tier), $($_.Kind), $($_.Window), $($_.Path))" } | Sort-Object -Unique) -join "`n")
         'Azure roles - (role @ scope [assignment])'              = (@($AzurePairs | Sort-Object -Unique) -join "`n")
         'Graph application permissions'                          = (@($GraphPermissions | Sort-Object -Unique) -join "`n")
+        'Last sign-in'                                           = $lastSignInDisplay
         'Credentials - (not expired; app and service principal)' = (Format-CredentialCount $live)
         'Longest credential validity (days)'                     = $(if ($longest.Count) { $longest[0].Days } else { '' })
         'Next credential expiry'                                 = $(if ($next.Count) { $next[0].End.ToString('yyyy-MM-dd') } else { '' })
@@ -3159,7 +3316,7 @@ function Get-SpByKeys {
 }
 function Read-WorkloadInventory {
     param([Collections.Generic.HashSet[string]]$WorkloadIds)
-    $properties = 'id,appId,displayName,servicePrincipalType,appOwnerOrganizationId,keyCredentials,passwordCredentials'
+    $properties = 'id,appId,displayName,servicePrincipalType,appOwnerOrganizationId,createdDateTime,keyCredentials,passwordCredentials'
     $base = "https://graph.microsoft.com/v1.0/servicePrincipals?`$select=$properties&`$top=100"
     $bulk = $false
     if ($WorkloadIds.Count -ge 150) {
@@ -3233,6 +3390,32 @@ try {
         if (@($spGraphPermissions[$spId] | Where-Object { $listedPermissions -contains $_ }).Count) { $null = $workloadIds.Add($spId) }
     }
     Read-WorkloadInventory $workloadIds
+    $signInRequests = @(foreach ($spId in $workloadIds) {
+            $sp = if ($spById.ContainsKey($spId)) { $spById[$spId] } else { $null }
+            $appId = [string](Get-PropertyValue $sp 'appId')
+            if ($sp -and $appId) {
+                $filter = [uri]::EscapeDataString("appId eq '$appId'")
+                [pscustomobject]@{ Key = $spId; Url = "/reports/servicePrincipalSignInActivities?`$filter=$filter" }
+            }
+        })
+    $signInResponses = Get-GraphBatchResponseMap -RequestItems $signInRequests -ApiVersion 'beta' -Activity 'Service principal sign-in activity'
+    $signInBySpId = @{}
+    foreach ($request in $signInRequests) {
+        $spId = [string]$request.Key
+        if (-not $signInResponses.ContainsKey($spId)) {
+            $signInBySpId[$spId] = [pscustomobject]@{ Readable = $false; LastSignIn = $null }
+            continue
+        }
+        $response = $signInResponses[$spId]
+        $status = [int](Get-PropertyValue $response 'status')
+        if ($status -lt 200 -or $status -ge 300) {
+            $signInBySpId[$spId] = [pscustomobject]@{ Readable = $false; LastSignIn = $null }
+            continue
+        }
+        $activities = @(Get-PropertyValue (Get-PropertyValue $response 'body') 'value')
+        $dates = @($activities | ForEach-Object { Get-ServicePrincipalLastSignIn $_ } | Where-Object { $_ } | Sort-Object -Descending)
+        $signInBySpId[$spId] = [pscustomobject]@{ Readable = $true; LastSignIn = $(if ($dates.Count) { $dates[0] } else { $null }) }
+    }
     # Owners of every listed service principal, and the app registration (credentials, owners) when the app belongs to this tenant.
     $workloadRequests = @(foreach ($spId in $workloadIds) {
             [pscustomobject]@{ Key = "spowners-$spId"; Url = "/servicePrincipals/$spId/owners?`$select=id,displayName,userPrincipalName" }
@@ -3266,6 +3449,7 @@ try {
             GraphPermissions = @(if ($spGraphPermissions.ContainsKey($spId)) { $spGraphPermissions[$spId] })
             AppOwners        = @(Get-PropertyValue (& $detailBody "appowners-$spId") 'value')
             SpOwners         = @(Get-PropertyValue (& $detailBody "spowners-$spId") 'value')
+            SignInData       = $(if ($signInBySpId.ContainsKey($spId)) { $signInBySpId[$spId] } else { [pscustomobject]@{ Readable = $false; LastSignIn = $null } })
         }
         $null = $workloadRows.Add((Get-WorkloadIdentityRow @rowArgs))
     }
@@ -3301,12 +3485,14 @@ foreach ($uid in $allUserIds) {
         AccountEnabled = $null
         LastSignIn     = $null
         Licenses       = ''
-        ProductivityLicenses = ''
+        EntraP2Enabled = $false
+        MailboxPlans   = ''
+        LicensePlansReadable = $false
         ManagerEmail   = $null
     }
     $bu = if ($bulkUserLookup.ContainsKey($uid)) { $bulkUserLookup[$uid] } else { $null }
     if (-not $bu) {
-        Write-Warning "User $uid not found in bulk user data."
+        Write-CollectionFailure "User $uid not found in bulk user data."
         continue
     }
     $rec = $script:userEnrichmentCache[$uid]
@@ -3325,21 +3511,32 @@ foreach ($uid in $allUserIds) {
         } else { $null }
     } else { $null }
     $skus = [System.Collections.Generic.List[string]]::new()
-    $productivity = [System.Collections.Generic.List[string]]::new()
     foreach ($l in @((Get-PropertyValue $bu 'assignedLicenses'))) {
         if (-not $l) { continue }
         $sid = [string](Get-PropertyValue $l 'skuId')
         if (-not $sid) { continue }
         $lbl = if ($skuNameMap.ContainsKey($sid)) { $skuNameMap[$sid] } else { $sid }
         if (-not $skus.Contains($lbl)) { $null = $skus.Add($lbl) }
-        if ($skuProductivityPlans.ContainsKey($sid)) {
-            $disabledPlans = @(Get-PropertyValue $l 'disabledPlans' | ForEach-Object { [string]$_ })
-            $enabledPlans = @($skuProductivityPlans[$sid] | Where-Object { $disabledPlans -notcontains $_.Id } | ForEach-Object { $_.Name })
-            if ($enabledPlans.Count) { $null = $productivity.Add("$lbl ($(($enabledPlans | Sort-Object -Unique) -join ', '))") }
+    }
+    if (Test-PropertyPresent $bu 'assignedPlans') {
+        $rec.LicensePlansReadable = $true
+        $enabledAssignedPlans = @(Get-PropertyValue $bu 'assignedPlans' | Where-Object {
+                (Get-PropertyValue $_ 'capabilityStatus') -ieq 'Enabled'
+            })
+        $rec.EntraP2Enabled = @($enabledAssignedPlans | Where-Object {
+                (Get-PropertyValue $_ 'servicePlanId') -ieq $EntraP2ServicePlanId
+            }).Count -gt 0
+        $mailboxPlans = [System.Collections.Generic.List[string]]::new()
+        foreach ($assignedPlan in $enabledAssignedPlans) {
+            $planId = [string](Get-PropertyValue $assignedPlan 'servicePlanId')
+            $planName = [string]$MailboxServicePlanNames[$planId]
+            if ($planName -and -not $mailboxPlans.Contains($planName)) { $null = $mailboxPlans.Add($planName) }
         }
+        $rec.MailboxPlans = ($mailboxPlans | Sort-Object) -join '; '
+    } else {
+        Write-CollectionFailure "User $uid did not return assignedPlans in the bulk user inventory; licence checks are incomplete for this account."
     }
     $rec.Licenses = ($skus | Sort-Object) -join ', '
-    $rec.ProductivityLicenses = ($productivity | Sort-Object) -join '; '
     if ($phase3Index -eq 1 -or $phase3Index % 100 -eq 0 -or $phase3Index -eq $phase3Total) {
         Write-Host "  Enrichment progress: $phase3Index/$phase3Total" -ForegroundColor DarkGray
     }
@@ -3568,9 +3765,12 @@ foreach ($uid in $allUserIds) {
     if ($caExcluded -and -not $isBreakGlass) {
         Add-Finding -CheckId 'ADMIN-CA-EXCLUDED' -Severity 'High' -Area 'Admin accounts' -Object $userAcct -Detail "Privileged account ($tier) is excluded from enabled Conditional Access policies: $($caExcluded -replace "`n", '; ')." -Remediation 'Remove the exclusion. If this is an emergency-access account, pass it in -BreakGlassUpn.'
     }
-    if ($rec.ProductivityLicenses -and -not $isServiceAccount -and -not $isBreakGlass) {
+    if ($rec.LicensePlansReadable -and -not $rec.EntraP2Enabled -and -not $isServiceAccount -and -not $isBreakGlass -and -not $isGuest) {
+        Add-Finding -CheckId 'ADMIN-NO-ENTRA-P2' -Severity 'Medium' -Area 'Admin accounts' -Object $userAcct -Detail "Privileged account ($tier) has no enabled Microsoft Entra ID P2 service plan, so risk-based Conditional Access cannot cover the account under Entra P2. Assigned licences: $(if ($rec.Licenses) { $rec.Licenses } else { 'none' })." -Remediation 'Assign an Entra ID P2-equivalent licence that enables the AAD_PREMIUM_P2 service plan, directly or through a bundle, and confirm the account is included in risk-based Conditional Access policies.'
+    }
+    if ($rec.MailboxPlans -and -not $isServiceAccount) {
         $eligibleOnly = -not (Test-UserHasStandingAccess -UserId $uid)
-        Add-Finding -CheckId 'ADMIN-LICENSED' -Severity $(if ($eligibleOnly) { 'Info' } else { 'Low' }) -Area 'Admin accounts' -Object $userAcct -Detail "Privileged account ($tier) has licences with a mailbox or productivity apps: $($rec.ProductivityLicenses).$(if ($eligibleOnly) { ' All of its privileged access is PIM-eligible, which CIS 1.1.4 accepts for a daily account.' })" -Remediation 'Use a separate admin account with no licence (or Entra ID P1/P2 only); keep mailbox and productivity licences on the everyday account.'
+        Add-Finding -CheckId 'ADMIN-LICENSED' -Severity $(if ($eligibleOnly) { 'Info' } else { 'Low' }) -Area 'Admin accounts' -Object $userAcct -Detail "Privileged account ($tier) has enabled Exchange service plans that provide a mailbox: $($rec.MailboxPlans).$(if ($eligibleOnly) { ' All of its privileged access is PIM-eligible, so this is informational while activation remains controlled.' })" -Remediation 'Disable the Exchange mailbox service plan on the privileged account. Keep Entra ID P2, but assign mailbox and productivity licences to a separate everyday account.'
     }
     if ($rec.OnPremSync -eq $true -and $userRoles.Length) {
         Add-Finding -CheckId 'ADMIN-SYNCED' -Severity $(if ($tier -eq 'Tier0') { 'High' } else { 'Medium' }) -Area 'Admin accounts' -Object $userAcct -Detail "On-premises synced account holds Entra roles ($tier), so an on-premises compromise reaches them." -Remediation 'Use a cloud-only account for Entra roles.'
@@ -3637,6 +3837,66 @@ foreach ($pol in $caPolicies) {
         if ($x) { $null = $caGroupIds.Add([string]$x) }
     }
 }
+$caGroupPolicyMap = @{}
+foreach ($pol in @($caPolicies | Where-Object { (Get-PropertyValue $_ 'state') -in 'enabled', 'enabledForReportingButNotEnforced' })) {
+    $policyId = [string](Get-PropertyValue $pol 'id')
+    $policyName = [string](Coalesce (Get-PropertyValue $pol 'displayName') $policyId)
+    $users = Get-NestedProp $pol 'conditions' 'users'
+    foreach ($gid in @(Get-PropertyValue $users 'includeGroups')) {
+        if ($gid) { Add-UniqueMapValue -Map $caGroupPolicyMap -Key ([string]$gid) -Value "$policyName (include)" }
+    }
+    foreach ($gid in @(Get-PropertyValue $users 'excludeGroups')) {
+        if ($gid) { Add-UniqueMapValue -Map $caGroupPolicyMap -Key ([string]$gid) -Value "$policyName (exclude)" }
+    }
+}
+$tier0GroupReasons = @{}
+foreach ($map in @($script:groupActiveRoleMap, $script:groupEligibleRoleMap)) {
+    foreach ($gid in @($map.Keys)) {
+        foreach ($role in @($map[$gid] | Where-Object { (Get-Risk $_) -eq 'Tier0' })) {
+            Add-UniqueMapValue -Map $tier0GroupReasons -Key ([string]$gid) -Value "Entra role: $role"
+        }
+    }
+}
+foreach ($gid in @($azureGroupAccessMap.Keys)) {
+    $access = $azureGroupAccessMap[$gid]
+    $azurePairs = @(@(Get-AzurePermanentPairs -Access $access) + @($access.Active) + @($access.Eligible) | Sort-Object -Unique)
+    foreach ($pair in @($azurePairs | Where-Object { Test-AzureTier0Pair $_ })) {
+        Add-UniqueMapValue -Map $tier0GroupReasons -Key ([string]$gid) -Value "Azure role: $pair"
+    }
+}
+$tier0GroupIds = [System.Collections.Generic.HashSet[string]]::new([string[]]@($tier0GroupReasons.Keys), [System.StringComparer]::OrdinalIgnoreCase)
+$tier0EligibleGroupParents = @{}
+foreach ($gid in $tier0GroupIds) {
+    foreach ($eligibleGroupId in @(Get-PropertyValue $script:groupPimEligibleGroupMap $gid)) {
+        if ($eligibleGroupId) { Add-UniqueMapValue -Map $tier0EligibleGroupParents -Key ([string]$eligibleGroupId) -Value ([string]$gid) }
+    }
+}
+$protectionGroupIds = [System.Collections.Generic.HashSet[string]]::new([string[]]@($caGroupPolicyMap.Keys), [System.StringComparer]::OrdinalIgnoreCase)
+foreach ($gid in $tier0GroupIds) { $null = $protectionGroupIds.Add($gid) }
+foreach ($gid in @($tier0EligibleGroupParents.Keys)) { $null = $protectionGroupIds.Add($gid) }
+Read-GroupProtectionData -GroupIds @($protectionGroupIds)
+foreach ($gid in @($caGroupPolicyMap.Keys | Sort-Object)) {
+    if ((Get-GroupProtectionStatus -GroupId $gid) -ne 'Unprotected') { continue }
+    $groupName = (Get-GroupDetail -GroupId $gid).Name
+    $policyRefs = @($caGroupPolicyMap[$gid] | Sort-Object -Unique)
+    Add-Finding -CheckId 'GROUP-CA-NOT-PROTECTED' -Severity 'High' -Area 'Conditional Access groups' -Object $groupName -Detail "Conditional Access group is neither role-assignable nor management-restricted. Referenced by: $($policyRefs -join '; ')." -Remediation 'Use a role-assignable group, or place a security group in a restricted management administrative unit, then update the Conditional Access references if its object ID changes.'
+}
+$tier0ProtectionReasons = @{}
+foreach ($gid in @($tier0GroupReasons.Keys)) {
+    foreach ($reason in @($tier0GroupReasons[$gid])) {
+        Add-UniqueMapValue -Map $tier0ProtectionReasons -Key $gid -Value "Grants Tier 0 access through $reason"
+    }
+}
+foreach ($gid in @($tier0EligibleGroupParents.Keys | Sort-Object)) {
+    $parents = @($tier0EligibleGroupParents[$gid] | ForEach-Object { (Get-GroupDetail -GroupId $_).Name } | Sort-Object -Unique)
+    Add-UniqueMapValue -Map $tier0ProtectionReasons -Key $gid -Value "PIM-eligible membership in Tier 0 group(s): $($parents -join ', ')"
+}
+foreach ($gid in @($tier0ProtectionReasons.Keys | Sort-Object)) {
+    if ((Get-GroupProtectionStatus -GroupId $gid) -ne 'Unprotected') { continue }
+    $groupName = (Get-GroupDetail -GroupId $gid).Name
+    $reasons = @($tier0ProtectionReasons[$gid] | Sort-Object -Unique)
+    Add-Finding -CheckId 'GROUP-TIER0-NOT-PROTECTED' -Severity 'High' -Area 'Tier 0 groups' -Object $groupName -Detail "Group is neither role-assignable nor management-restricted. Tier 0 access path(s): $($reasons -join '; ')." -Remediation 'Use a role-assignable group, or place a security group in a restricted management administrative unit, then update every role assignment or PIM-for-Groups eligibility schedule if its object ID changes.'
+}
 try {
     foreach ($g in @(Get-GraphCollection -Uri 'https://graph.microsoft.com/v1.0/groups?$filter=isAssignableToRole eq true&$select=id,displayName&$top=999' -Activity 'Role-assignable groups')) {
         $rgid = [string](Get-PropertyValue $g 'id')
@@ -3645,7 +3905,7 @@ try {
         Add-Finding -CheckId 'GROUP-ROLEASSIGNABLE-UNUSED' -Severity 'Low' -Area 'Entra groups' -Object $unusedRoleAssignable[$rgid] -Detail 'Role-assignable group holds no Entra role (active or eligible) and no Azure role, and no Conditional Access policy references it.' -Remediation 'Delete the group if it is no longer needed, or assign the role it was created for.'
     }
 } catch {
-    Write-Warning "Role-assignable group lookup failed: $($_.Exception.Message)"
+    Write-CollectionFailure "Role-assignable group lookup failed: $($_.Exception.Message)"
 }
 foreach ($gid in ($pimGroupGids | Sort-Object)) {
     $activeRoles = @(if ($script:groupActiveRoleMap.ContainsKey($gid)) { $script:groupActiveRoleMap[$gid] } else { @() })
@@ -3754,7 +4014,7 @@ foreach ($gid in ($azureGroupAccessMap.Keys | Sort-Object)) {
         & $addFinding 'AZ-GROUP-PRIVILEGED-ROLE' 'Medium' "privileged Azure role granted through group membership: $p" 'Keep ownership and membership of this group tightly controlled (PIM for Groups, access reviews).'
     }
     # Eligible-only access is not standing: members still have to activate through PIM for Azure resources.
-    $standingPairs = @(@($permanentPairs) + @($activePairs) | Sort-Object -Unique)
+    $standingPairs = @(Get-AzureStandingPairs -Access $a)
     if ($pim.Enabled -like 'No*' -and $standingPairs.Count) {
         & $addFinding 'AZ-GROUP-STANDING-MEMBERS' $(if (@($standingPairs | Where-Object { $privilegedPairs -contains $_ }).Count) { 'High' } else { 'Medium' }) "membership is permanent: PIM for Groups is not enabled, so $(@($members -split "`n").Count) member(s) hold standing Azure access: $($standingPairs -join '; ')." 'Enable PIM for Groups and make members eligible, or make the Azure assignment eligible.'
     }
@@ -3920,49 +4180,54 @@ if ($ExportConditionalAccess) {
     Start-AuditPhase 'Conditional Access offline export'
     Write-Host "`nWriting Conditional Access offline export..." -ForegroundColor Cyan
     $CaExportPath = [System.IO.Path]::Combine([System.IO.Path]::GetDirectoryName($OutputPath), 'ca-offline-export.json')
+    $caExportTempPath = "$CaExportPath.$([guid]::NewGuid().ToString('N')).tmp"
     try {
-    if ($inventoryFailed -or $script:locationsFailed) { throw 'Required CA inventory incomplete; not writing the offline export.' }
-    & {
-        # @() inside each retried block stops a retry repeating pages already returned; none outside, so one item stays a JSON object as before.
-        $tenant = $script:organization
-        $policies = Invoke-WithRetry -Description 'CA policies (CA export)' -Operation { @(Get-MgBetaIdentityConditionalAccessPolicy -All -ErrorAction Stop) }
-        $authStrengthPolicies = Invoke-WithRetry -Description 'Authentication strengths (CA export)' -Operation {
-            @(Get-MgBetaPolicyAuthenticationStrengthPolicy -All -ErrorAction Stop)
-        }
-        $objectIds = [System.Collections.Generic.HashSet[string]]::new()
-        foreach ($p in $policies) {
-            $u = if ($null -ne $p.Conditions) { $p.Conditions.Users }
-            if ($null -eq $u) { continue }
-            foreach ($id in @($u.IncludeUsers + $u.ExcludeUsers + $u.IncludeGroups + $u.ExcludeGroups + $u.IncludeRoles + $u.ExcludeRoles)) {
-                if ($id -match '^[0-9a-fA-F-]{36}$') { [void]$objectIds.Add($id) }
+        if ($inventoryFailed -or $script:locationsFailed) { throw 'Required CA inventory incomplete; not writing the offline export.' }
+        & {
+            # @() inside each retried block stops a retry repeating pages already returned; none outside, so one item stays a JSON object as before.
+            $tenant = $script:organization
+            $policies = Invoke-WithRetry -Description 'CA policies (CA export)' -Operation { @(Get-MgBetaIdentityConditionalAccessPolicy -All -ErrorAction Stop) }
+            $authStrengthPolicies = Invoke-WithRetry -Description 'Authentication strengths (CA export)' -Operation {
+                @(Get-MgBetaPolicyAuthenticationStrengthPolicy -All -ErrorAction Stop)
             }
-        }
-        # An object that cannot be read (for example a deleted user) is written as null, as before.
-        $directoryObjects = foreach ($id in $objectIds) {
-            try {
-                Invoke-WithRetry -Description "Directory object $id (CA export)" -Operation { Get-MgDirectoryObject -DirectoryObjectId $id -ErrorAction Stop }
-            } catch {
-                Write-Verbose "Directory object $id not resolved: $($_.Exception.Message)"
-                $null
+            $objectIds = [System.Collections.Generic.HashSet[string]]::new()
+            foreach ($p in $policies) {
+                $u = if ($null -ne $p.Conditions) { $p.Conditions.Users }
+                if ($null -eq $u) { continue }
+                foreach ($id in @($u.IncludeUsers + $u.ExcludeUsers + $u.IncludeGroups + $u.ExcludeGroups + $u.IncludeRoles + $u.ExcludeRoles)) {
+                    if ($id -match '^[0-9a-fA-F-]{36}$') { [void]$objectIds.Add($id) }
+                }
             }
+            # An object that cannot be read (for example a deleted user) is written as null, as before.
+            $directoryObjects = foreach ($id in $objectIds) {
+                try {
+                    Invoke-WithRetry -Description "Directory object $id (CA export)" -Operation { Get-MgDirectoryObject -DirectoryObjectId $id -ErrorAction Stop }
+                } catch {
+                    Write-Verbose "Directory object $id not resolved: $($_.Exception.Message)"
+                    $null
+                }
+            }
+            $export = [ordered]@{
+                tenantId                       = $tenant.Id
+                tenantDisplayName              = $tenant.DisplayName
+                conditionalAccessPolicies      = $policies
+                namedLocations                 = $script:exportLocations
+                servicePrincipals              = $servicePrincipals
+                directoryObjects               = $directoryObjects
+                authenticationStrengthPolicies = $authStrengthPolicies
+                subscribedSkus                 = $subscribedSkus
+            }
+            $export | ConvertTo-Json -Depth 25 | Out-File -LiteralPath $caExportTempPath -Encoding utf8
+            Write-Host "Prepared $CaExportPath ($(@($policies).Count) CA policies, $(@($servicePrincipals).Count) service principals, $(@($directoryObjects | Where-Object { $_ }).Count) of $($objectIds.Count) referenced directory objects resolved)" -ForegroundColor DarkGray
         }
-        $export = [ordered]@{
-            tenantId                       = $tenant.Id
-            tenantDisplayName              = $tenant.DisplayName
-            conditionalAccessPolicies      = $policies
-            namedLocations                 = $script:exportLocations
-            servicePrincipals              = $servicePrincipals
-            directoryObjects               = $directoryObjects
-            authenticationStrengthPolicies = $authStrengthPolicies
-            subscribedSkus                 = $subscribedSkus
-        }
-        $export | ConvertTo-Json -Depth 25 | Out-File -LiteralPath $CaExportPath -Encoding utf8
-        Write-Host "Saved $CaExportPath ($(@($policies).Count) CA policies, $(@($servicePrincipals).Count) service principals, $(@($directoryObjects | Where-Object { $_ }).Count) of $($objectIds.Count) referenced directory objects resolved)" -ForegroundColor Green
-        }
+        Move-Item -LiteralPath $caExportTempPath -Destination $CaExportPath -Force -ErrorAction Stop
+        Write-Host "Saved $CaExportPath" -ForegroundColor Green
         $caExportStatus = $CaExportPath
     } catch {
         $caExportStatus = "failed: $($_.Exception.Message)"
         Write-CollectionFailure "Conditional Access offline export failed: $($_.Exception.Message)"
+    } finally {
+        if (Test-Path -LiteralPath $caExportTempPath) { Remove-Item -LiteralPath $caExportTempPath -Force }
     }
     $servicePrincipals = $null
 }
@@ -4090,59 +4355,74 @@ $findingsData = if ($script:findingRows.Count) {
 }
 $pkg = [OfficeOpenXml.ExcelPackage]::new()
 $longValues = [Collections.Generic.List[object]]::new()
+$resolvedOutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+$workbookTempPath = [System.IO.Path]::Combine(
+    [System.IO.Path]::GetDirectoryName($resolvedOutputPath),
+    ".$([System.IO.Path]::GetFileName($resolvedOutputPath)).$([guid]::NewGuid().ToString('N')).tmp.xlsx"
+)
 try {
-    $excel = @{ ExcelPackage = $pkg; FreezeTopRow = $true; BoldTopRow = $true; TableStyle = 'Medium2'; PassThru = $true }
-    Split-LongCells $findingsData 'Findings'
-    $null = $findingsData | Export-Excel @excel -WorksheetName 'Findings' -AutoFilter
-    Set-SheetWidths -Worksheet $pkg.Workbook.Worksheets['Findings'] -Widths $FindingWidths
-    Split-LongCells $summaryData 'Summary'
-    $null = $summaryData | Export-Excel @excel -WorksheetName 'Summary' -NoNumberConversion 'Value'
-    Set-SheetWidths -Worksheet $pkg.Workbook.Worksheets['Summary'] -Widths @(30, 100)
-    $roleRows = @($report | Sort-Object RiskCategory, RoleName)
-    Split-LongCells $roleRows 'PIM Role Configurations'
-    $null = $roleRows | Export-Excel @excel -WorksheetName 'PIM Role Configurations' -AutoSize -AutoFilter
-    $ws1 = $pkg.Workbook.Worksheets['PIM Role Configurations']
-    $ws1.Column(3).Width = 50
-    $ws1.Column(4).Width = 50
-    $ws1.Column(6).Width = 25
-    $ws1.Column(7).Width = 18
-    $ws1.Column(8).Width = 35
-    $ws1.Column(9).Width = 50
-    Set-ExcelRange -Worksheet $ws1 -Range $ws1.Dimension.Address -WrapText
-    foreach ($t in @(
-        @{ Data = $activeData; Name = 'active admins'; Widths = $IssueWidths }
-        @{ Data = $inactiveData; Name = 'inactive admins'; Widths = $IssueWidths }
-        @{ Data = $tier0ReductionRows; Name = 'Tier 0 role reduction'; Widths = $Tier0Widths }
-        @{ Data = $pimGroupData; Name = 'entra groups'; Widths = $PimGroupWidths }
-        @{ Data = $azureGroupData; Name = 'azure groups'; Widths = $AzureGroupWidths }
-        @{ Data = $azurePolicyData; Name = 'Azure Role Policies'; Widths = $AzurePolicyWidths }
-        @{ Data = $workloadData; Name = 'Workload Identities'; Widths = $WorkloadWidths }
-        @{ Data = $noMfaData; Name = 'No MFA'; Widths = $NoMfaWidths }
-        )) {
-        Split-LongCells $t.Data $t.Name
-        $null = $t.Data | Export-Excel @excel -WorksheetName $t.Name -AutoFilter
-        Set-SheetWidths -Worksheet $pkg.Workbook.Worksheets[$t.Name] -Widths $t.Widths
+    try {
+        $excel = @{ ExcelPackage = $pkg; FreezeTopRow = $true; BoldTopRow = $true; TableStyle = 'Medium2'; PassThru = $true }
+        Split-LongCells $findingsData 'Findings'
+        $null = $findingsData | Export-Excel @excel -WorksheetName 'Findings' -AutoFilter
+        Set-SheetWidths -Worksheet $pkg.Workbook.Worksheets['Findings'] -Widths $FindingWidths
+        Split-LongCells $summaryData 'Summary'
+        $null = $summaryData | Export-Excel @excel -WorksheetName 'Summary' -NoNumberConversion 'Value'
+        Set-SheetWidths -Worksheet $pkg.Workbook.Worksheets['Summary'] -Widths @(30, 100)
+        $roleRows = @($report | Sort-Object RiskCategory, RoleName)
+        Split-LongCells $roleRows 'PIM Role Configurations'
+        $null = $roleRows | Export-Excel @excel -WorksheetName 'PIM Role Configurations' -AutoSize -AutoFilter
+        $ws1 = $pkg.Workbook.Worksheets['PIM Role Configurations']
+        $ws1.Column(3).Width = 50
+        $ws1.Column(4).Width = 50
+        $ws1.Column(6).Width = 25
+        $ws1.Column(7).Width = 18
+        $ws1.Column(8).Width = 35
+        $ws1.Column(9).Width = 50
+        Set-ExcelRange -Worksheet $ws1 -Range $ws1.Dimension.Address -WrapText
+        foreach ($t in @(
+            @{ Data = $activeData; Name = 'active admins'; Widths = $IssueWidths }
+            @{ Data = $inactiveData; Name = 'inactive admins'; Widths = $IssueWidths }
+            @{ Data = $tier0ReductionRows; Name = 'Tier 0 role reduction'; Widths = $Tier0Widths }
+            @{ Data = $pimGroupData; Name = 'entra groups'; Widths = $PimGroupWidths }
+            @{ Data = $azureGroupData; Name = 'azure groups'; Widths = $AzureGroupWidths }
+            @{ Data = $azurePolicyData; Name = 'Azure Role Policies'; Widths = $AzurePolicyWidths }
+            @{ Data = $workloadData; Name = 'Workload Identities'; Widths = $WorkloadWidths }
+            @{ Data = $noMfaData; Name = 'No MFA'; Widths = $NoMfaWidths }
+            )) {
+            Split-LongCells $t.Data $t.Name
+            $null = $t.Data | Export-Excel @excel -WorksheetName $t.Name -AutoFilter
+            Set-SheetWidths -Worksheet $pkg.Workbook.Worksheets[$t.Name] -Widths $t.Widths
+        }
+        # Conditional Access sheet: dynamic columns -> AutoSize then cap width at 55 and wrap
+        Split-LongCells $caData 'Conditional Access'
+        $null = $caData | Export-Excel @excel -WorksheetName 'Conditional Access' -AutoSize -AutoFilter
+        $wsCa = $pkg.Workbook.Worksheets['Conditional Access']
+        for ($c = 1; $c -le $wsCa.Dimension.Columns; $c++) {
+            if ($wsCa.Column($c).Width -gt 55) { $wsCa.Column($c).Width = 55 }
+        }
+        Set-ExcelRange -Worksheet $wsCa -Range $wsCa.Dimension.Address -WrapText
+        if ($longValues.Count) {
+            $null = $longValues | Export-Excel @excel -WorksheetName 'Long values' -AutoFilter -NoNumberConversion 'Text'
+            Set-SheetWidths -Worksheet $pkg.Workbook.Worksheets['Long values'] -Widths @(30, 12, 45, 10, 90)
+        }
+        Start-AuditPhase 'Workbook save'
+        if ($PerformanceDiagnostics) {
+            $null = $script:performanceRows | Export-Excel @excel -WorksheetName 'Performance' -AutoFilter -AutoSize
+        }
+        foreach ($worksheet in @($pkg.Workbook.Worksheets)) { Hide-EmptyColumns $worksheet }
+        $pkg.SaveAs([IO.FileInfo]$workbookTempPath)
+    } finally {
+        $pkg.Dispose()
     }
-    # Conditional Access sheet: dynamic columns -> AutoSize then cap width at 55 and wrap
-    Split-LongCells $caData 'Conditional Access'
-    $null = $caData | Export-Excel @excel -WorksheetName 'Conditional Access' -AutoSize -AutoFilter
-    $wsCa = $pkg.Workbook.Worksheets['Conditional Access']
-    for ($c = 1; $c -le $wsCa.Dimension.Columns; $c++) {
-        if ($wsCa.Column($c).Width -gt 55) { $wsCa.Column($c).Width = 55 }
-    }
-    Set-ExcelRange -Worksheet $wsCa -Range $wsCa.Dimension.Address -WrapText
-    if ($longValues.Count) {
-        $null = $longValues | Export-Excel @excel -WorksheetName 'Long values' -AutoFilter -NoNumberConversion 'Text'
-        Set-SheetWidths -Worksheet $pkg.Workbook.Worksheets['Long values'] -Widths @(30, 12, 45, 10, 90)
-    }
-    Start-AuditPhase 'Workbook save'
-    if ($PerformanceDiagnostics) {
-        $null = $script:performanceRows | Export-Excel @excel -WorksheetName 'Performance' -AutoFilter -AutoSize
-    }
-    $pkg.SaveAs([IO.FileInfo]$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath))
+    Move-Item -LiteralPath $workbookTempPath -Destination $resolvedOutputPath -Force -ErrorAction Stop
 } finally {
-    $pkg.Dispose()
+    if (Test-Path -LiteralPath $workbookTempPath) { Remove-Item -LiteralPath $workbookTempPath -Force }
 }
 Start-AuditPhase
+if ($script:collectionFailures.Count) {
+    Write-Warning "Completed with incomplete data; report saved to $OutputPath."
+    throw "Audit completed with $($script:collectionFailures.Count) collection error(s). The incomplete workbook was saved to $OutputPath."
+}
 Write-Host ''
 Write-Host "Done. v$ScriptVersion saved to $OutputPath" -ForegroundColor Green

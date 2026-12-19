@@ -14,13 +14,13 @@ Workbook to check. Default: the newest PrivilegedAccessAudit_*.xlsx in the curre
 Expected-results file. Default: audit-test.expected.json beside the script.
 
 .EXAMPLE
-pwsh -NoProfile -File .\Test-AuditReport.ps1
+pwsh -NoProfile -File .\development\Test-AuditReport.ps1
 
 .EXAMPLE
-pwsh -NoProfile -File .\Test-AuditReport.ps1 -WorkbookPath .\PrivilegedAccessAudit_contoso_20261126-0500_v16_60.xlsx
+pwsh -NoProfile -File .\development\Test-AuditReport.ps1 -WorkbookPath .\PrivilegedAccessAudit_contoso_20261126-0500_v16_60.xlsx
 
 .NOTES
-See CHANGELOG.md for version history.
+See ../CHANGELOG.md for version history.
 #>
 #requires -Version 7.0
 [CmdletBinding()]
@@ -28,13 +28,13 @@ param(
     [string]$WorkbookPath,
     [string]$ExpectedPath = (Join-Path $PSScriptRoot 'audit-test.expected.json')
 )
-$ScriptName, $ScriptVersion = 'Test-AuditReport.ps1', '1.3'
+$ScriptName, $ScriptVersion = 'Test-AuditReport.ps1', '1.5'
 Write-Host "Running $ScriptName version $ScriptVersion" -ForegroundColor Cyan
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 Import-Module -Name 'ImportExcel' -ErrorAction Stop
 if (-not (Test-Path -LiteralPath $ExpectedPath)) {
-    throw "Expected-results file not found: $ExpectedPath. Run 'Initialize-AuditTestTenant.ps1' first."
+    throw "Expected-results file not found: $ExpectedPath. Run '.\development\Initialize-AuditTestTenant.ps1' first."
 }
 if (-not $WorkbookPath) {
     $WorkbookPath = Get-ChildItem -Path @((Get-Location).Path, $PSScriptRoot) -Filter 'PrivilegedAccessAudit_*.xlsx' -File -ErrorAction SilentlyContinue |

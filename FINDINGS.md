@@ -24,6 +24,7 @@ The same check, object and detail are reported once per run.
 - **Permanent / active / eligible:** an *active* assignment grants access now; an *eligible* one must be activated through PIM. *Permanent* means no end date.
 - **Break-glass accounts:** the accounts passed in `-BreakGlassUpn`. They are exempt from the checks that would otherwise flag a correctly configured emergency-access account.
 - **Service accounts:** users whose UPN starts with `-ServiceAccountPrefix`. They are exempt from the direct-assignment, licence and phishing-resistant checks.
+- **Guest privilege:** guest and external users are flagged by `ADMIN-GUEST`, but are not checked for a tenant-assigned Entra ID P2 plan because their licence is supplied by the home tenant.
 
 ### Severity of Entra role assignments
 
@@ -58,6 +59,8 @@ The same check, object and detail are reported once per run.
 | PIMGROUP-PERMANENT-MEMBERS | PIM for Groups | High | A PIM-enabled group that grants an Entra or Azure role has permanent members, who bypass activation. |
 | GROUP-PRIVILEGED-OWNER | Group owners | High / Medium | A role-granting group has owners or PIM-eligible owners. High if any owner is not Tier 0. |
 | GROUP-NESTED | Nested groups | High (Tier 0) / Medium | A role-granting group contains other groups. |
+| GROUP-CA-NOT-PROTECTED | Conditional Access groups | High | An enabled or report-only Conditional Access group is neither role-assignable nor management-restricted. Unreadable group properties produce an incomplete report, not a finding. |
+| GROUP-TIER0-NOT-PROTECTED | Tier 0 groups | High | A group granting Entra or Azure Tier 0 access, or a group eligible for PIM membership in such a group, is neither role-assignable nor management-restricted. Unreadable group properties produce an incomplete report, not a finding. |
 | GROUP-ROLEASSIGNABLE-UNUSED | Entra groups | Low | A role-assignable group holds no Entra or Azure role, and no Conditional Access policy references it. |
 
 ## Azure RBAC and PIM for Azure resources
@@ -87,7 +90,8 @@ These checks apply to every user with privileged access: any Entra role, or a pr
 | ADMIN-CA-EXCLUDED | High | The account is excluded from at least one enabled Conditional Access policy. Break-glass accounts are exempt. |
 | ADMIN-GUEST | High (Tier 0) / Medium | A guest or external (`#EXT#`) account holds privileged access. |
 | ADMIN-SYNCED | High (Tier 0) / Medium | An on-premises synced account holds an Entra role. |
-| ADMIN-LICENSED | Low / Info | The account has a licence with an enabled mailbox or productivity service plan (Entra ID P1/P2 alone passes). Info when all of its privileged access is PIM-eligible. Service and break-glass accounts are exempt. |
+| ADMIN-NO-ENTRA-P2 | Medium | The account has privileged access but no enabled Microsoft Entra ID P2 service plan. Guest, service and break-glass accounts are exempt. |
+| ADMIN-LICENSED | Low / Info | The account has an enabled Exchange service plan that provides a mailbox. Info when all of its privileged access is PIM-eligible. Service accounts are exempt; break-glass accounts are checked. |
 | ADMIN-DISABLED | Medium | A disabled account still holds privileged access. |
 | ADMIN-INACTIVE | Medium | An enabled account has not signed in successfully in 90 days (`$InactiveDaysThreshold`). Break-glass accounts are exempt. |
 
@@ -115,14 +119,15 @@ A service principal is *privileged* when it raises `SP-ENTRA-ROLE`, `SP-AZURE-TI
 | SP-PRIVILEGED-SECRET | High | A privileged service principal has an unexpired client secret on the app registration or the service principal. |
 | SP-CREDENTIAL-LONG-LIVED | Medium | A privileged service principal has an unexpired credential valid for more than 180 days (`$CredentialMaxDays`). |
 | SP-CREDENTIAL-EXPIRED | Info | Expired credentials remain on a service principal listed on the Workload Identities sheet. |
+| SP-PRIVILEGED-INACTIVE | Medium | A privileged service principal has no recorded sign-in for more than 90 days, or is more than 90 days old and has never signed in. Unreadable sign-in data is reported as unknown and does not raise a finding. |
 | SP-PRIVILEGED-OWNER | High (guest or not Tier 0) / Medium | A privileged app registration or service principal has owners. |
 | SP-FIRSTPARTY-CREDENTIAL | High | A Microsoft first-party service principal has unexpired credentials. Checked across every service principal. |
 
-Microsoft first-party service principals raise only `SP-FIRSTPARTY-CREDENTIAL`. Managed identities raise no credential findings, because Azure issues and rotates their credentials. A SAML token-signing certificate is not counted as a credential.
+Microsoft first-party service principals raise only `SP-FIRSTPARTY-CREDENTIAL`. Managed identities raise no credential findings, because Azure issues and rotates their credentials. A SAML token-signing certificate is not counted as a credential. Sign-in inactivity is evaluated after service-principal privilege has been established.
 
 ## Adding a check
 
 1. Emit it with `Add-Finding -CheckId -Severity -Area -Object -Detail -Remediation`.
 2. Add its framework IDs to `$FindingReferences` in `Invoke-PrivilegedAccessAudit.ps1`.
 3. Add a row to this page and to [FRAMEWORK-MAPPING.md](FRAMEWORK-MAPPING.md).
-4. Add a `New-Check` entry in `Initialize-AuditTestTenant.ps1` if the test tenant can seed it.
+4. Add a `New-Check` entry in `development/Initialize-AuditTestTenant.ps1` if the test tenant can seed it.

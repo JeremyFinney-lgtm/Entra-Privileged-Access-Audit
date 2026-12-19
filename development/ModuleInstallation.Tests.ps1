@@ -8,6 +8,23 @@ function Assert-True {
     if (-not $Condition) { throw $Message }
 }
 
+$initializerPath = Join-Path $repositoryRoot 'development\Initialize-AuditTestTenant.ps1'
+$initializerText = Get-Content -LiteralPath $initializerPath -Raw
+$tokens = $null
+$parseErrors = $null
+$initializerAst = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Resolve-Path -LiteralPath $initializerPath),
+    [ref]$tokens,
+    [ref]$parseErrors
+)
+Assert-True (-not $parseErrors.Count) 'Test initializer did not parse.'
+$initializerParameters = @($initializerAst.ParamBlock.Parameters.Name.VariablePath.UserPath)
+foreach ($expectedParameter in 'ApplyCisBaseline', 'CisCaTargetAllUsers', 'AllowLargeTenant', 'Force', 'RemoveObsolete') {
+    Assert-True ($initializerParameters -contains $expectedParameter) "Missing test initializer parameter: -$expectedParameter"
+}
+Assert-True ($initializerText -match '\$TenantUserLimit = 100') 'The test initializer limit changed without updating its safety test.'
+Assert-True ($initializerText -notmatch '\$ConfigureCis\s*=\s*\$true') 'CIS baseline is no longer opt-in.'
+
 function Invoke-ModuleScenario {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'The local mocks prevent real installations and imports.')]
     param(
@@ -15,14 +32,13 @@ function Invoke-ModuleScenario {
         [object[]]$AvailableModules,
         [bool]$RunAzure = $true,
         [bool]$Preview = $false,
-        [bool]$InstallMissingModules = $false,
         [bool]$FailInstall = $false
     )
     $source = Get-Content -LiteralPath (Join-Path $repositoryRoot $ScriptName) -Raw
     $start = $source.IndexOf('$GraphModules = @(')
     $guard = $source.IndexOf('$LoadedGraphModules = @(', $start)
     $missing = $source.IndexOf('$MissingModules = @(', $guard)
-    $endMarker = if ($ScriptName -eq 'Initialize-AuditTestTenant.ps1') { '# -- Graph sign-in' } else { '$RequiredCommands = @{' }
+    $endMarker = if ((Split-Path -Leaf $ScriptName) -eq 'Initialize-AuditTestTenant.ps1') { '# -- Graph sign-in' } else { '$RequiredCommands = @{' }
     $end = $source.IndexOf($endMarker, $missing)
     if ($start -lt 0 -or $guard -lt 0 -or $missing -lt 0 -or $end -lt 0) {
         throw "Could not locate module setup in $ScriptName."
@@ -68,25 +84,23 @@ function Invoke-ModuleScenario {
     }
 }
 
-foreach ($scriptName in @('Initialize-AuditTestTenant.ps1', 'Invoke-PrivilegedAccessAudit.ps1')) {
+foreach ($scriptName in @('development\Initialize-AuditTestTenant.ps1', 'Invoke-PrivilegedAccessAudit.ps1')) {
     $available = @(
         [pscustomobject]@{ Name = 'Microsoft.Graph.Authentication'; Version = [version]'2.40.0' }
         [pscustomobject]@{ Name = 'Microsoft.Graph.Groups'; Version = [version]'2.41.2' }
         [pscustomobject]@{ Name = 'Az.Accounts'; Version = [version]'1.0' }
         [pscustomobject]@{ Name = 'ImportExcel'; Version = [version]'1.0' }
     )
-    foreach ($legacySwitch in @($false, $true)) {
-        $result = Invoke-ModuleScenario -ScriptName $scriptName -AvailableModules $available -InstallMissingModules $legacySwitch
-        Assert-True ($null -eq $result.Failure) "$scriptName failed: $($result.Failure)"
-        $graphInstalls = @($result.Installs | Where-Object { $_.Name[0] -like 'Microsoft.Graph.*' })
-        Assert-True ($graphInstalls.Count -eq ($result.GraphModules.Count - 1)) "$scriptName did not install each missing Graph module."
-        Assert-True (@($graphInstalls | Where-Object { $_.Name.Count -ne 1 -or $_.RequiredVersion -ne $result.GraphVersion }).Count -eq 0) "$scriptName did not pin Graph installs."
-        Assert-True (@($graphInstalls | Where-Object { $_.Name[0] -eq 'Microsoft.Graph.Authentication' }).Count -eq 1) "$scriptName did not replace the missing pinned Graph version."
-        Assert-True (@($graphInstalls | Where-Object { $_.Name[0] -eq 'Microsoft.Graph.Groups' }).Count -eq 0) "$scriptName reinstalled an available Graph module."
-        Assert-True (@($result.Installs | Where-Object { $_.Scope -ne 'CurrentUser' -or -not $_.Force -or -not $_.AllowClobber }).Count -eq 0) "$scriptName used unexpected install options."
-        $otherInstalls = @($result.Installs | Where-Object { $_.Name[0] -notlike 'Microsoft.Graph.*' })
-        Assert-True ($otherInstalls.Count -eq 1 -and $otherInstalls[0].Name.Count -eq 1 -and $otherInstalls[0].Name[0] -eq 'Az.Resources') "$scriptName installed unexpected non-Graph modules."
-    }
+    $result = Invoke-ModuleScenario -ScriptName $scriptName -AvailableModules $available
+    Assert-True ($null -eq $result.Failure) "$scriptName failed: $($result.Failure)"
+    $graphInstalls = @($result.Installs | Where-Object { $_.Name[0] -like 'Microsoft.Graph.*' })
+    Assert-True ($graphInstalls.Count -eq ($result.GraphModules.Count - 1)) "$scriptName did not install each missing Graph module."
+    Assert-True (@($graphInstalls | Where-Object { $_.Name.Count -ne 1 -or $_.RequiredVersion -ne $result.GraphVersion }).Count -eq 0) "$scriptName did not pin Graph installs."
+    Assert-True (@($graphInstalls | Where-Object { $_.Name[0] -eq 'Microsoft.Graph.Authentication' }).Count -eq 1) "$scriptName did not replace the missing pinned Graph version."
+    Assert-True (@($graphInstalls | Where-Object { $_.Name[0] -eq 'Microsoft.Graph.Groups' }).Count -eq 0) "$scriptName reinstalled an available Graph module."
+    Assert-True (@($result.Installs | Where-Object { $_.Scope -ne 'CurrentUser' -or -not $_.Force -or -not $_.AllowClobber }).Count -eq 0) "$scriptName used unexpected install options."
+    $otherInstalls = @($result.Installs | Where-Object { $_.Name[0] -notlike 'Microsoft.Graph.*' })
+    Assert-True ($otherInstalls.Count -eq 1 -and $otherInstalls[0].Name.Count -eq 1 -and $otherInstalls[0].Name[0] -eq 'Az.Resources') "$scriptName installed unexpected non-Graph modules."
 
     $availablePinned = @($result.GraphModules | ForEach-Object { [pscustomobject]@{ Name = $_; Version = [version]$result.GraphVersion } }) + @(
         [pscustomobject]@{ Name = 'Az.Accounts'; Version = [version]'1.0' }
@@ -105,13 +119,13 @@ foreach ($scriptName in @('Initialize-AuditTestTenant.ps1', 'Invoke-PrivilegedAc
     Assert-True ($result.Failure -and $result.Failure.Exception.Message -match 'Simulated installation failure' -and $result.Imports.Count -eq 0) "$scriptName did not stop on an installation failure."
 }
 
-$result = Invoke-ModuleScenario -ScriptName 'Initialize-AuditTestTenant.ps1' -AvailableModules @() -RunAzure $false
+$result = Invoke-ModuleScenario -ScriptName 'development\Initialize-AuditTestTenant.ps1' -AvailableModules @() -RunAzure $false
 Assert-True ($null -eq $result.Failure -and @($result.Installs | Where-Object { $_.Name[0] -like 'Az.*' }).Count -eq 0) 'Graph-only setup tried to install Azure modules.'
 
-$result = Invoke-ModuleScenario -ScriptName 'Initialize-AuditTestTenant.ps1' -AvailableModules @() -Preview $true
+$result = Invoke-ModuleScenario -ScriptName 'development\Initialize-AuditTestTenant.ps1' -AvailableModules @() -Preview $true
 Assert-True ($result.Failure -and $result.Failure.Exception.Message -match '-WhatIf cannot install them' -and $result.Installs.Count -eq 0 -and $result.Imports.Count -eq 0) 'Cleanup preview did not stop before installing missing modules.'
 
-$result = Invoke-ModuleScenario -ScriptName 'Initialize-AuditTestTenant.ps1' -AvailableModules $availablePinned -Preview $true
+$result = Invoke-ModuleScenario -ScriptName 'development\Initialize-AuditTestTenant.ps1' -AvailableModules $availablePinned -Preview $true
 Assert-True ($null -eq $result.Failure -and $result.Installs.Count -eq 0) 'Cleanup preview failed with all modules available.'
 
 Write-Host 'Module installation tests passed.'

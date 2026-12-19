@@ -14,7 +14,7 @@ All test IDs on this page were checked against these sources on 2026-11-26:
 
 - **Covered:** the report checks it.
 - **Partial:** the report checks part of it; the gap is named.
-- **Planned:** an item in [PLAN.md](PLAN.md) closes the gap.
+- **Planned:** an item in [development/PLAN.md](development/PLAN.md) closes the gap.
 - **Out of scope:** the reason is given. Run Maester or ZTA for these.
 
 The frameworks scope "privileged" differently from the report. Maester's "Control Plane" (the EntraOps classification) and Microsoft's `isPrivileged` role flag (used by CIS 5.3.1 and ZTA) are not the report's Tier 0. `ENTRA-USER-DIRECT-ACTIVE` covers Tier 0 to Tier 2, which is broader than Control Plane. Any `isPrivileged` role that the report puts in Tier 3 raises `ROLE-TIER-UNCLASSIFIED`.
@@ -43,7 +43,8 @@ The frameworks scope "privileged" differently from the report. Maester's "Contro
 | Area | ZTA | Maester | CIS v7 | Report | Status |
 |---|---|---|---|---|---|
 | Privileged accounts are cloud-only | 21814 | MT.1026, MT.1081; CISA MS.AAD.7.3 | 1.1.1 | `ADMIN-SYNCED` (any Entra role) | Covered |
-| No productivity licence or mailbox on admin accounts | – | MT.1028 | 1.1.4 | `ADMIN-LICENSED` (enabled mailbox or productivity service plans; Info when all privileged access is eligible) | Covered |
+| Privileged accounts can use risk-based Conditional Access | 21797, 21799 | MT.1012, MT.1013 | 5.2.2.6, 5.2.2.7 | `ADMIN-NO-ENTRA-P2` (no enabled `AAD_PREMIUM_P2` service plan) | Partial: verifies the per-account entitlement, while the risk-policy checks verify configuration |
+| No mailbox on admin accounts | – | MT.1028 | 1.1.4 | `ADMIN-LICENSED` (enabled Exchange mailbox service plan; Info when all privileged access is eligible) | Covered for mailboxes; partial for CIS 1.1.4's broader application-footprint requirement |
 | No stale accounts in privileged roles | 21854 | MT.1029 | – | `ADMIN-INACTIVE` (90 days), `ADMIN-DISABLED` | Covered |
 | Guests do not hold privileged roles | 22128 | MT.1025 | – | `ADMIN-GUEST` (any Entra role or privileged Azure role) | Covered |
 | All members are MFA capable | – | – | 5.2.3.4 | `ADMIN-NO-MFA`; No MFA sheet (all member users) | Covered |
@@ -71,7 +72,8 @@ The frameworks scope "privileged" differently from the report. Maester's "Contro
 | Area | ZTA | Maester | CIS v7 | Report | Status |
 |---|---|---|---|---|---|
 | No nested groups in PIM for Groups or other role-granting groups | 21882 | – | – | `GROUP-NESTED`; `Nested groups` column on both group sheets | Covered |
-| Groups used by Conditional Access are in a restricted management administrative unit | 21832 | MT.1035 | – | None | Out of scope: Conditional Access |
+| Groups used by Conditional Access are protected from unrestricted membership changes | 21832 | MT.1035 | – | `GROUP-CA-NOT-PROTECTED` | Covered: accepts a role-assignable group or an RMAU-protected group |
+| Tier 0 groups and eligible membership groups are protected from unrestricted membership changes | – | – | – | `GROUP-TIER0-NOT-PROTECTED` | Covered: checks Entra Tier 0, Azure Tier 0 and nested PIM-eligible group principals |
 
 ### Workload identities
 
@@ -82,7 +84,7 @@ The frameworks scope "privileged" differently from the report. Maester's "Contro
 | Client secrets and long-lived credentials | 21772, 21773, 21896, 21992 | MT.1027, MT.1198, MT.1199 | 5.1.5.3, 5.1.5.4, 5.1.5.6 | `SP-PRIVILEGED-SECRET`, `SP-CREDENTIAL-LONG-LIVED`, `SP-CREDENTIAL-EXPIRED` | Partial: checked per privileged service principal. The CIS controls are tenant app management policies, which the report does not read. MT.1199 also flags credentials that expire soon; the report flags only expired ones. |
 | Credentials on Microsoft first-party service principals | 21774 | – | – | `SP-FIRSTPARTY-CREDENTIAL` | Covered |
 | Owners of privileged apps | 21867, 21868 | MT.1063, MT.1077, MT.1078 | – | `SP-PRIVILEGED-OWNER` (High for guest owners) | Partial: covers MT.1077, MT.1078 and ZTA 21868 for privileged apps. ZTA 21867 (every app has an owner) and MT.1063 (app owners have MFA) are not checked. |
-| Unused privileged apps and permissions | 21770, 21771 | MT.1079 | – | None | Planned (`SP-PRIVILEGED-INACTIVE`) |
+| Unused privileged apps and permissions | 21770, 21771 | MT.1079 | – | `SP-PRIVILEGED-INACTIVE`; `Last sign-in` on Workload Identities | Partial: checks 90-day service-principal inactivity, not per-permission usage |
 
 ### Conditional Access for admins (out of scope)
 
@@ -123,6 +125,7 @@ The **References** column of the Findings sheet. Keep this table in step with `$
 | ROLE-TIER-UNCLASSIFIED | CIS 5.3.1; ZTA 21815, 21816 |
 | ADMIN-SYNCED | CIS 1.1.1; ZTA 21814; MT.1026, MT.1081; CISA MS.AAD.7.3 |
 | ADMIN-LICENSED | CIS 1.1.4; MT.1028 |
+| ADMIN-NO-ENTRA-P2 | CIS 5.2.2.6, 5.2.2.7; ZTA 21797, 21799; MT.1012, MT.1013 |
 | ADMIN-INACTIVE | ZTA 21854; MT.1029 |
 | ADMIN-DISABLED | ZTA 21854; MT.1029 |
 | ADMIN-GUEST | ZTA 22128; MT.1025 |
@@ -133,10 +136,12 @@ The **References** column of the Findings sheet. Keep this table in step with `$
 | ADMIN-BREAKGLASS-COUNT | CIS 1.1.2; ZTA 21835 |
 | ADMIN-BREAKGLASS-NOT-EXCLUDED | CIS 1.1.2; MT.1005, MT.1034, MT.1191 |
 | GROUP-NESTED | ZTA 21882 |
+| GROUP-CA-NOT-PROTECTED | ZTA 21832; MT.1035 |
 | AZ-ROOT-ELEVATED | ZTA 21788; MT.1056 |
 | AZ-TIER0-STANDING | ZTA 21788 |
 | SP-ENTRA-ROLE | CIS 5.3.1; ZTA 21836; MT.1027, MT.1207, MT.1209 |
 | SP-AZURE-TIER0 | ZTA 21836 |
+| SP-PRIVILEGED-INACTIVE | ZTA 21770, 21771; MT.1079 |
 | SP-GRAPH-TIER0 | MT.1050, MT.1223 |
 | SP-GRAPH-HIGH-RISK | MT.1051, MT.1223 |
 | SP-PRIVILEGED-SECRET | CIS 5.1.5.3; ZTA 21772; MT.1027 |

@@ -2,15 +2,15 @@
 
 A read-only PowerShell audit of privileged access in Microsoft Entra ID, Microsoft 365 and Azure. It covers PIM, role-assignable groups, admin accounts, break-glass accounts, workload identities and Conditional Access. Results are exported to an Excel workbook, with findings mapped to the CIS Microsoft 365 Foundations Benchmark, Microsoft Zero Trust Assessment, Maester and CISA SCuBA.
 
-> **The audit is read-only.** `Invoke-PrivilegedAccessAudit.ps1` requests only `*.Read*` Microsoft Graph permissions and Azure Reader access, and makes no changes to the tenant. The separate test-tenant script (see [Development and testing](#development-and-testing)) does make changes.
+> **The audit is read-only.** `Invoke-PrivilegedAccessAudit.ps1` requests only `*.Read*` Microsoft Graph permissions and Azure Reader access, and makes no changes to the tenant. The separate [development test workflow](development/README.md) does make changes.
 
 ## What it checks
 
 | Area | Examples |
 |---|---|
 | Entra roles and PIM | Permanent active assignments to Tier 0 roles, activation controls (MFA, approval, justification, maximum duration), approvers, notifications, Global Administrator count, roles Microsoft marks as privileged |
-| Groups | Role-assignable groups without PIM for Groups, permanent members of PIM-enabled groups, privileged group owners, nested groups, unused role-assignable groups |
-| Admin accounts | Synced (not cloud-only) admins, licensed admins with a mailbox or Office apps, guests with privileged roles, inactive admins, admins excluded from Conditional Access, no MFA or no phishing-resistant method registered |
+| Groups | Unprotected Conditional Access and Tier 0 groups, role-assignable groups without PIM for Groups, permanent members of PIM-enabled groups, privileged group owners, nested groups, unused role-assignable groups |
+| Admin accounts | Synced (not cloud-only) admins, privileged accounts without Entra ID P2, mailbox-enabled admin accounts, guests with privileged roles, inactive admins, admins excluded from Conditional Access, no MFA or no phishing-resistant method registered |
 | Emergency access | Existence, enabled state, Conditional Access exclusion and CIS 1.1.2 configuration of break-glass accounts |
 | Azure | Standing Owner, User Access Administrator and RBAC Administrator access at the root, management groups and subscriptions; elevated access at `/`; PIM for Azure role policies |
 | Workload identities | Service principals with Entra roles, privileged Azure roles or high-risk Graph application permissions; secrets, long-lived credentials, credentials on Microsoft first-party apps, owners |
@@ -58,7 +58,6 @@ pwsh -NoProfile -File .\Invoke-PrivilegedAccessAudit.ps1 `
 | `-ExportConditionalAccess` | Also write `ca-offline-export.json` in the workbook folder. This includes a full service principal inventory. |
 | `-PerformanceDiagnostics` | Show collection timings and progress, and add a Performance worksheet. |
 | `-ClientId`, `-TenantId`, `-CertificateThumbprint` | Sign in as an app registration (see below). |
-| `-InstallMissingModules` | Retained for compatibility; missing modules are installed automatically. |
 
 Run `Get-Help .\Invoke-PrivilegedAccessAudit.ps1 -Full` for the full help.
 
@@ -72,7 +71,7 @@ The audit keeps the bulk user and sign-in query. It reads the authentication reg
 
 The workload collector checks service principals with Entra roles, privileged Azure access or listed Graph permissions, plus Microsoft first-party credentials across the tenant. It normally requests credential metadata for these candidates only. For a dense workload population it can be cheaper to page the full collection and retain just the candidates. Without the offline export, the Conditional Access sheet looks up only referenced application and service principal names not already known.
 
-With `-PerformanceDiagnostics`, compare phase duration, Graph and ARM calls, batch items, pages, retries, wait time, membership cache hits and misses, and process memory. Calls and latency are measured at the script's request wrappers; SDK-internal requests, retries and pages are not counted separately. Group processing time excludes shared network calls. The worksheet includes workbook assembly; the console also reports the final save. Check **Collection errors**, **Failed groups** and **Azure sweep error** in Summary before relying on the findings. An incomplete lookup is not evidence that no access exists.
+With `-PerformanceDiagnostics`, compare phase duration, Graph and ARM calls, batch items, pages, retries, wait time, membership cache hits and misses, and process memory. Calls and latency are measured at the script's request wrappers; SDK-internal requests, retries and pages are not counted separately. Group processing time excludes shared network calls. The worksheet includes workbook assembly; the console also reports the final save. Check **Collection errors**, **Failed groups** and **Azure sweep error** in Summary before relying on the findings. An incomplete lookup is not evidence that no access exists. The script saves the marked-incomplete workbook before returning a non-zero exit status.
 
 ### Emergency-access accounts
 
@@ -96,8 +95,10 @@ All three parameters are required. Both IDs are on the app registration's **Over
 
 1. Upload the certificate's public key (`.cer`) under **Certificates & secrets**. The certificate, with its private key, must be in `Cert:\CurrentUser\My` or `Cert:\LocalMachine\My` for the account that runs the report.
 2. Under **API permissions**, add these Microsoft Graph **application** permissions and grant admin consent: `RoleManagement.Read.Directory`, `RoleManagementPolicy.Read.AzureADGroup`, `PrivilegedEligibilitySchedule.Read.AzureADGroup`, `PrivilegedAssignmentSchedule.Read.AzureADGroup`, `EntitlementManagement.Read.All`, `AuditLog.Read.All`, `Directory.Read.All` and `Policy.Read.All`.
-   - `Directory.Read.All` and `Policy.Read.All` also cover the narrower `User.Read.All`, `Group.Read.All`, `Application.Read.All`, `Organization.Read.All` and `Policy.Read.ConditionalAccess`.
-   - `RoleManagement.Read.All` can replace `RoleManagement.Read.Directory`.
+   - `Directory.Read.All` covers the user, group, application, service principal, organization and SKU reads; separate requests for `User.Read.All`, `Group.Read.All`, `Application.Read.All` and `Organization.Read.All` are not needed.
+   - `Policy.Read.All` covers Conditional Access and is required for named-location reads in the standard run. `Policy.Read.ConditionalAccess` alone is insufficient for the complete Conditional Access worksheet, so the script does not request it separately.
+   - `RoleManagement.Read.Directory` covers directory-role definitions, assignments and policies. `RoleManagement.Read.All` can replace it because it includes all RBAC providers.
+   - Directory-role scopes do not cover PIM for Groups. `RoleManagementPolicy.Read.AzureADGroup`, `PrivilegedEligibilitySchedule.Read.AzureADGroup` and `PrivilegedAssignmentSchedule.Read.AzureADGroup` are separate requirements for group policy, eligible membership and active membership.
    - The app needs no Entra role. The report stops and names any missing permission.
 3. For the Azure sheets, give the app Reader on the tenant root management group, or on each management group and subscription to sweep.
 
@@ -114,139 +115,39 @@ The workbook contains these sheets:
 | PIM Role Configurations | One row per Entra role: assignments and PIM policy |
 | Active and inactive admins | Anyone with an Entra role or a privileged Azure role, split by recent sign-in, with registered authentication methods |
 | Tier 0 role reduction | Every path to each Tier 0 role |
-| Entra groups, Azure groups | Role-granting and prefix groups, owners and PIM for Groups status |
+| Entra groups, Azure groups | Role-granting and prefix groups, management protection findings, owners and PIM for Groups status |
 | Azure Role Policies | PIM for Azure policy of privileged roles at each management group and subscription |
-| Workload Identities | Privileged service principals, their credentials and owners |
+| Workload Identities | Privileged service principals, their last sign-in, credentials and owners |
 | No MFA | Accounts without MFA registered |
 | Conditional Access | One row per policy |
 | Performance | Optional phase timing, collection and retry statistics (`-PerformanceDiagnostics`) |
 | Long values | Only when a value exceeds Excel's 32,767-character cell limit. The original cell points here. Join the text parts in part-number order for the specified sheet, row and column. |
 
+Columns with no values in any data row are hidden on every worksheet. Unhide them in Excel if a fixed-width column view is needed.
+
 **Upgrade from v16.60:** Add `-ExportConditionalAccess` to any automation that consumes `ca-offline-export.json`. Without the switch the audit neither writes nor removes an existing JSON file. The Conditional Access worksheet is always included. The optional export preserves the Graph PowerShell object format for policies, named locations, service principals, referenced users, groups and roles, authentication strengths and subscribed SKUs.
 
 > **Both files are sensitive.** They describe your tenant's privileged access and its weaknesses. Store them securely and never commit them; `.gitignore` excludes them. See [SECURITY.md](SECURITY.md).
 
+Default workbook names are collision-safe within the output minute. Workbook and Conditional Access JSON output are published from temporary files so an interrupted write does not replace the previous complete file.
+
+## References and attribution
+
+- [Securing identities in the Microsoft cloud](https://security.googlecloudcommunity.com/community-blog-42/whitepaper-securing-identities-in-the-microsoft-cloud-6077)
+- [Abusing Intune permissions in Entra ID environments](https://cloud.google.com/blog/topics/threat-intelligence/abusing-intune-permissions-entra-id-environments)
+- [Microsoft incident response lessons on cloud identity compromise](https://www.microsoft.com/en-us/security/blog/2023/12/05/microsoft-incident-response-lessons-on-preventing-cloud-identity-compromise/)
+- [CISA ScubaGear Entra ID baseline](https://github.com/cisagov/ScubaGear/blob/main/PowerShell/ScubaGear/baselines/aad.md)
+- [Managing privileged roles in Entra ID: a pragmatic approach](https://www.trustedsec.com/blog/managing-privileged-roles-in-microsoft-entra-id-a-pragmatic-approach)
+- [MITRE ATT&CK T1098: Account Manipulation](https://attack.mitre.org/techniques/T1098/)
+- [ConditionalAccessDocumentation](https://github.com/nicolonsky/ConditionalAccessDocumentation), adapted for Conditional Access worksheet logic under the MIT license; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)
+
 ## Development and testing
 
-Run `.\tests\AuditPerformance.Tests.ps1` for an offline workbook and request regression check. It requires ImportExcel, uses synthetic data and does not sign in or install modules.
-
-> **Warning:** `Initialize-AuditTestTenant.ps1` changes the connected tenant, including tenant-wide settings. Run it only in a dedicated test or demo tenant.
-
-The test tooling proves that the audit detects what it should. Three steps make up the cycle:
-
-1. `Initialize-AuditTestTenant.ps1` creates known-bad test fixtures and writes the expected results.
-2. `Invoke-PrivilegedAccessAudit.ps1` runs against the test tenant.
-3. `Test-AuditReport.ps1` checks the workbook against the expected results.
-
-To test module installation handling without installing modules or connecting to a tenant, run `pwsh -NoProfile -File .\tests\ModuleInstallation.Tests.ps1`.
-
-### Populate a test tenant
+The test initializer, validator, offline tests, expected results and full workflow documentation are in [development/](development/README.md). The initializer changes tenant data and must only run in a dedicated tenant.
 
 ```powershell
-pwsh -NoProfile -File .\Initialize-AuditTestTenant.ps1 -ExcludeUpn '<admin-upn>' -SubscriptionId '<test-subscription-id>'
-```
-
-The script creates or updates users and groups, assigns Entra roles, changes PIM policy settings, and writes expected validation results. Supplying `-SubscriptionId` also enables Azure role assignments and creates an Azure resource group. Review the parameters and the configuration variables near the top of the script before you run it.
-
-Missing Graph modules, and Azure modules when a subscription is used, are installed automatically for the current user. A cleanup preview with `-WhatIf` does not install modules; if any are missing, the script prints installation commands and stops.
-
-The script needs more extensive write permissions, including permissions to manage users, groups, role assignments and PIM policies. The signed-in account must have Privileged Role Administrator active for Entra role assignment requests. Azure Owner or User Access Administrator is needed only for the Azure test cases. Some test cases need PIM licensing (Entra ID P2).
-
-The script displays the connected tenant name, default domain and tenant ID. It then requires `Y` before it makes tenant changes.
-
-A confirmed run creates or updates `test-tenant.state.json` beside the script. The file records:
-
-- managed fixture IDs
-- successful changes
-- the subscription ID, when supplied
-- original values for reversible settings
-
-If no state file exists, exact-name fixtures already present in the test tenant are adopted into the ledger. Keep the file until cleanup completes. It is excluded from Git because it contains tenant-specific data. A `populate.state.json` file from an earlier version is renamed automatically.
-
-`-SubscriptionId` is optional for setup. Supply it to run the Azure test cases. Without it, the script skips the following:
-
-- Azure-only group fixtures
-- Azure module loading and sign-in
-- resource and role setup
-- Azure validation checks
-
-Other options:
-
-- `-Location` (default `australiaeast`) sets the resource-group region.
-- `-GuestUpn` (optional) accepts an existing guest's resource-tenant UPN or email address. Without it, the guest-admin check is optional.
-- Eligible and active test assignments use the `$EligibleDuration` (default `P180D`) and `$ActiveDuration` (default `P90D`) configuration variables. On rerun, assignments that end within `$RenewWithinDays` (default 14) are extended.
-- `$ExpectedResultsPath` sets the expected-results JSON path. It defaults to `audit-test.expected.json` beside the script.
-
-The script prints a step summary and exits with code 1 if any step failed.
-
-`audit-test.expected.json` is a validation specification. It contains the expected report command and per-sheet checks, and `Test-AuditReport.ps1` reads it when checking a workbook. It is not a cleanup ledger, so it is separate from the state file.
-
-#### Tenant-wide changes
-
-The script changes the tenant-wide PIM policy of `$Tier0TestRole`. The default is `Intune Administrator`, a real role. The changes are:
-
-- maximum activation (`$RoleMaxActivation`)
-- MFA, justification and ticketing on activation
-- assignment expiry
-- approval by the account that runs the script
-
-PIM-for-Groups policies use `$GroupMaxActivation`. The first stateful run snapshots each policy rule before changing it, and cleanup restores that snapshot. These configuration values are not command-line parameters.
-
-By default (`$ConfigureCis = $true`), the script also applies CIS Microsoft 365 Foundations Benchmark v7.0.0 settings to the tenant:
-
-- Conditional Access policies (5.2.2.x), named `<Prefix> CIS <control> - ...`.
-- The allowed-countries named location (`$CisAllowedCountries`).
-- Authentication methods (5.2.3.1, 5.2.3.5, 5.2.3.6, 5.2.3.7).
-- Password protection and lockout (5.2.3.2, 5.2.3.8, 5.2.3.9).
-
-Pass `-ExcludeUpn '<admin-upn>'` on each run. That account is excluded from the CIS Conditional Access policies (5.3.x). If the account is missing, the script stops before it makes any change.
-
-The CIS Conditional Access policies apply to the test scope group unless `$CisCaTargetAllUsers` is `$true`. Authentication-method and password-protection settings are tenant-wide. The script captures each prior value before it records the change, and `-Cleanup` restores it.
-
-These changes need three extra delegated scopes, with admin consent: `Policy.ReadWrite.ConditionalAccess`, `Policy.ReadWrite.AuthenticationMethod` and `Directory.ReadWrite.All`.
-
-Some controls are not automated: 5.2.2.14 (needs IP ranges), 5.2.3.3 (on-premises), 5.2.3.4 (review only) and 5.2.3.10. Control 5.2.2.11 is skipped when the Microsoft Intune Enrollment service principal is not provisioned in the tenant.
-
-### Run and validate the audit
-
-Populate prints the exact report command. It uses the test group prefix, a test break-glass account that deliberately does not exist, and the test service-account prefix:
-
-```powershell
-pwsh -NoProfile -File .\Invoke-PrivilegedAccessAudit.ps1 -NamingPrefix 'PIM Report Test' -BreakGlassUpn 'pimreporttestbreakglass@<default-domain>' -ServiceAccountPrefix 'svc'
-pwsh -NoProfile -File .\Test-AuditReport.ps1
-```
-
-The validator reads the newest `PrivilegedAccessAudit_*.xlsx` unless `-WorkbookPath` is given. It prints PASS, FAIL or WARN per check and exits with code 1 if any check fails. It is read-only and needs no sign-in.
-
-The test setup includes a one-time manual Microsoft Entra entitlement-management step for the access-package scenario. The populate script prints the steps. The matching check is optional and reports WARN until the step is done.
-
-### Remove the test objects
-
-```powershell
-pwsh -NoProfile -File .\Initialize-AuditTestTenant.ps1 -Cleanup -WhatIf
-pwsh -NoProfile -File .\Initialize-AuditTestTenant.ps1 -Cleanup
-```
-
-Cleanup reads the tenant, subscription, object IDs and successful changes from `test-tenant.state.json`. It reverses the entries newest-first and saves progress after each reversal, so a failed cleanup can be retried. Each successful reversal removes its entry. After full success, the file keeps only `schemaVersion`, `tenantId`, `tenantName` and `defaultDomain`.
-
-- `-WhatIf` lists the plan without changing the tenant or the state file.
-- `-SubscriptionId` is not required: cleanup uses the subscription saved in the state file and signs in to it automatically. A supplied value must match the saved one.
-- Set `$Force = $true` in the configuration block to skip the `ShouldProcess` prompt. The demo-tenant confirmation still appears.
-- To delete only the legacy `<Prefix> Entra Active` and `<Prefix> Entra Eligible` groups, set `$RemoveObsolete = $true` and run the script without `-Cleanup`. Use `-WhatIf` to preview the deletions. This setting does not add those groups to state-based `-Cleanup`.
-
-Cleanup's reference preflight requests `Policy.Read.All` and `EntitlementManagement.Read.All`. Cleanup stops before making changes in any of these cases:
-
-- A tracked object is referenced by Conditional Access or an entitlement-management catalog. Remove the manual access package first.
-- The test resource group contains resources.
-
-`test-tenant.state.json` is required: cleanup will not fall back to deleting objects by name.
-
-### Code quality
-
-All scripts must parse cleanly and have no PSScriptAnalyzer findings with the repository settings:
-
-```powershell
-Invoke-ScriptAnalyzer -Path . -Settings .\PSScriptAnalyzerSettings.psd1
+pwsh -NoProfile -File .\development\ModuleInstallation.Tests.ps1
+pwsh -NoProfile -File .\development\AuditPerformance.Tests.ps1
 ```
 
 ## Repository contents
@@ -254,11 +155,14 @@ Invoke-ScriptAnalyzer -Path . -Settings .\PSScriptAnalyzerSettings.psd1
 | File | Purpose |
 |---|---|
 | `Invoke-PrivilegedAccessAudit.ps1` | The audit. Collects tenant data and writes the workbook. |
-| `Initialize-AuditTestTenant.ps1` | Creates and removes test fixtures in a dedicated test tenant. **Changes the tenant.** |
-| `Test-AuditReport.ps1` | Checks a workbook against `audit-test.expected.json`. |
+| `development/Initialize-AuditTestTenant.ps1` | Creates and removes test fixtures in a dedicated test tenant. **Changes the tenant.** |
+| `development/Test-AuditReport.ps1` | Checks a workbook against `development/audit-test.expected.json`. |
+| `development/AuditPerformance.Tests.ps1` | Offline collectors, paging, retry and workbook writer test with mocked Graph/Azure. |
+| `development/ModuleInstallation.Tests.ps1` | Verifies Graph/Az module pinning and fail-before-sign-in behavior. |
+| `development/README.md` | Test-tenant setup, safety, cleanup and validation workflow. |
 | `FINDINGS.md` | Reference for every check ID on the Findings sheet. |
 | `FRAMEWORK-MAPPING.md` | Coverage of CIS, Zero Trust Assessment, Maester and CISA SCuBA tests. |
-| `PLAN.md` | Development plan: remaining work and working rules. |
+| `development/PLAN.md` | Development plan: remaining work and working rules. |
 | `Role-Assignable_Groups_and_PIM_for_Groups.md` | Reference: role-assignable groups compared with PIM for Groups, and implementation patterns. |
 | `CHANGELOG.md` | Version history. |
 | `PSScriptAnalyzerSettings.psd1` | Analyzer settings. |

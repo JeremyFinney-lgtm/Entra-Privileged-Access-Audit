@@ -3,7 +3,7 @@
 Creates or removes Entra ID and Azure test data for Invoke-PrivilegedAccessAudit.ps1.
 
 .DESCRIPTION
-Creates test users, groups, role assignments and PIM settings, then writes expected validation results. With ConfigureCis true (default), also applies CIS Microsoft 365 Foundations Benchmark v7.0.0 Conditional Access (5.2.2.x), authentication-method and password-protection (5.2.3.x) settings, and excludes -ExcludeUpn from the Conditional Access policies (5.3.x). These settings are tenant-wide and are reverted by -Cleanup. Edit the configuration variables below the parameter block to change test names, durations, and cleanup defaults. Uses interactive sign-in and requires an Entra role that can manage roles, groups and PIM policy; directory-role assignment requests require Privileged Role Administrator to be active. Azure Owner or User Access Administrator is only needed when SubscriptionId is supplied. Use only in a dedicated demo tenant. Use -WhatIf with -Cleanup, or with RemoveObsolete enabled in the configuration block, to preview deletions; -WhatIf is not supported during setup.
+Creates test users, groups, role assignments and PIM settings, then writes expected validation results. CIS baseline changes are opt-in with -ApplyCisBaseline. Uses interactive sign-in and requires an Entra role that can manage roles, groups and PIM policy; directory-role assignment requests require Privileged Role Administrator to be active. Azure Owner or User Access Administrator is only needed when SubscriptionId is supplied. Use only in a dedicated demo tenant. Setup refuses tenants with more than 100 enabled users unless -AllowLargeTenant is passed. Use -WhatIf with -Cleanup or -RemoveObsolete to preview deletions; -WhatIf is not supported during setup.
 
 .PARAMETER SubscriptionId
 Optional Azure subscription ID for Azure test resources and role assignments. If omitted, Azure-only group fixtures, modules, sign-in, resource-group and role setup, and Azure validation checks are skipped. Cleanup reads the saved subscription ID from test-tenant.state.json.
@@ -15,29 +15,41 @@ Azure region for the test resource group. Used only when SubscriptionId is suppl
 Optional resource-tenant UPN or email address of an existing guest account to add to a test group for the guest-admin check. Empty by default, which skips that scenario.
 
 .PARAMETER ExcludeUpn
-UPN of the admin account excluded from every CIS Conditional Access policy (CIS 5.3.x). Required while the ConfigureCis setting is true. Not stored in the script; pass it on each run.
+UPN of the admin account excluded from every CIS Conditional Access policy (CIS 5.3.x). Required with -ApplyCisBaseline. Not stored in the script; pass it on each run.
+
+.PARAMETER ApplyCisBaseline
+Apply the tenant-wide CIS Conditional Access, authentication-method and password-protection changes. Off by default.
+
+.PARAMETER CisCaTargetAllUsers
+Target the CIS Conditional Access policies at all users instead of the test scope group. Requires -ApplyCisBaseline and a dedicated test tenant.
+
+.PARAMETER AllowLargeTenant
+Allow setup in a tenant with more than 100 enabled users. Cleanup and obsolete-object removal are unaffected.
+
+.PARAMETER Force
+Skip the cleanup confirmation prompt. The dedicated-tenant confirmation and safety checks still run.
+
+.PARAMETER RemoveObsolete
+Delete only the legacy test groups that are matched by $ObsoleteGroupNames. Supports -WhatIf.
 
 .PARAMETER Cleanup
-Revert the recorded test changes from test-tenant.state.json after confirmation. The saved subscription ID is used when present; no SubscriptionId parameter is required. Set the RemoveObsolete configuration variable to remove legacy groups without full cleanup, or Force to skip the cleanup confirmation; neither bypasses the demo-tenant confirmation or safety checks.
+Revert the recorded test changes from test-tenant.state.json after confirmation. The saved subscription ID is used when present; no SubscriptionId parameter is required. -Force skips only the cleanup confirmation.
 
 .PARAMETER WhatIf
-Preview cleanup without making changes. Valid with -Cleanup or when the RemoveObsolete configuration variable is true. Install required modules before using this option.
-
-.PARAMETER InstallMissingModules
-Retained for compatibility. Missing modules are installed automatically for the current user, except during -WhatIf.
+Preview cleanup without making changes. Valid with -Cleanup or -RemoveObsolete. Install required modules before using this option.
 
 .EXAMPLE
-pwsh -NoProfile -File .\Initialize-AuditTestTenant.ps1 -ExcludeUpn 'admin@contoso.onmicrosoft.com' -SubscriptionId '<test-subscription-id>'
+pwsh -NoProfile -File .\development\Initialize-AuditTestTenant.ps1 -ApplyCisBaseline -ExcludeUpn 'admin@contoso.onmicrosoft.com' -SubscriptionId '<test-subscription-id>'
 
-Creates the test fixtures, applies the CIS settings and writes audit-test.expected.json.
+Creates the test fixtures, applies the opt-in CIS settings and writes development\audit-test.expected.json.
 
 .EXAMPLE
-pwsh -NoProfile -File .\Initialize-AuditTestTenant.ps1 -ExcludeUpn 'admin@contoso.onmicrosoft.com' -GuestUpn 'guest@fabrikam.com'
+pwsh -NoProfile -File .\development\Initialize-AuditTestTenant.ps1 -GuestUpn 'guest@fabrikam.com'
 
 Also adds an existing guest account to a test group for the guest-admin check.
 
 .EXAMPLE
-pwsh -NoProfile -File .\Initialize-AuditTestTenant.ps1 -Cleanup -WhatIf
+pwsh -NoProfile -File .\development\Initialize-AuditTestTenant.ps1 -Cleanup -WhatIf
 
 Previews the rollback recorded in test-tenant.state.json.
 
@@ -54,14 +66,26 @@ param(
     [string]$GuestUpn = '',
     [string]$ExcludeUpn = '',
     [switch]$Cleanup,
-    [switch]$InstallMissingModules
+    [switch]$ApplyCisBaseline,
+    [switch]$CisCaTargetAllUsers,
+    [switch]$AllowLargeTenant,
+    [switch]$Force,
+    [switch]$RemoveObsolete
 )
 $PopulateStatePath = Join-Path $PSScriptRoot 'test-tenant.state.json'
+$LegacyRootPopulateStatePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'test-tenant.state.json'
 # State files written before v4.9 used the old name.
-$LegacyPopulateStatePath = Join-Path $PSScriptRoot 'populate.state.json'
-if (-not (Test-Path -LiteralPath $PopulateStatePath) -and (Test-Path -LiteralPath $LegacyPopulateStatePath)) {
-    Move-Item -LiteralPath $LegacyPopulateStatePath -Destination $PopulateStatePath -WhatIf:$false -Confirm:$false
-    Write-Host "Renamed '$LegacyPopulateStatePath' to '$PopulateStatePath'." -ForegroundColor DarkGray
+$LegacyPopulateStatePaths = @(
+    (Join-Path $PSScriptRoot 'populate.state.json')
+    $LegacyRootPopulateStatePath
+    (Join-Path (Split-Path -Parent $PSScriptRoot) 'populate.state.json')
+)
+if (-not (Test-Path -LiteralPath $PopulateStatePath)) {
+    $legacyState = $LegacyPopulateStatePaths | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($legacyState) {
+        Move-Item -LiteralPath $legacyState -Destination $PopulateStatePath -WhatIf:$false -Confirm:$false
+        Write-Host "Moved '$legacyState' to '$PopulateStatePath'." -ForegroundColor DarkGray
+    }
 }
 $script:PopulateState = $null
 $script:CleanupInProgress = $false
@@ -212,9 +236,13 @@ if ($Cleanup -and $SubscriptionId -and $StartupState['subscriptionId'] -and $Sub
 if ($Cleanup -and -not $SubscriptionId) { $SubscriptionId = [string]$StartupState['subscriptionId'] }
 $ResourceGroupName = 'rg-pim-report-test' # Azure test resource group.
 $ExpectedResultsPath = Join-Path $PSScriptRoot 'audit-test.expected.json' # Expected-results JSON path.
-$RemoveObsolete = $false # Remove legacy groups during cleanup.
+$LegacyRootExpectedResultsPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'audit-test.expected.json'
+if (-not (Test-Path -LiteralPath $ExpectedResultsPath) -and (Test-Path -LiteralPath $LegacyRootExpectedResultsPath)) {
+    Move-Item -LiteralPath $LegacyRootExpectedResultsPath -Destination $ExpectedResultsPath -WhatIf:$false -Confirm:$false
+    Write-Host "Moved '$LegacyRootExpectedResultsPath' to '$ExpectedResultsPath'." -ForegroundColor DarkGray
+}
+$TenantUserLimit = 100 # Setup refuses larger tenants unless -AllowLargeTenant is passed.
 $Prefix = 'PIM Report Test' # Prefix for seeded objects.
-$Force = $false # Skip cleanup confirmation.
 $DynamicGroupName = 'Dyn - Non Prefix Test Users' # Dynamic test-group name.
 $Tier0TestRole = 'Intune Administrator' # Tenant-wide PIM policy target.
 $GroupMaxActivation = 'PT4H' # Group PIM maximum activation.
@@ -222,8 +250,6 @@ $RoleMaxActivation = 'PT2H' # Entra role PIM maximum activation.
 $EligibleDuration = 'P180D' # Eligible assignment lifetime.
 $ActiveDuration = 'P90D' # Active assignment lifetime.
 $RenewWithinDays = 14 # Renew schedules near expiry.
-$ConfigureCis = $true # Apply CIS 5.2.2.x, 5.2.3.x and the 5.3.x admin exclusion (requires -ExcludeUpn).
-$CisCaTargetAllUsers = $false # $false: CIS Conditional Access policies target the test scope group only. $true: All users (affects every real user in the tenant; confirm first).
 $CisAllowedCountries = @('AU') # CIS 5.2.2.15: sign-ins from other countries are blocked. ISO 3166-1 alpha-2 codes.
 $CisSignInFrequencyHours = 4 # CIS 5.2.2.4: admin sign-in frequency.
 $CisReauthDays = 7 # CIS 5.2.2.13: periodic reauthentication.
@@ -231,7 +257,7 @@ $CisBannedPasswords = @('pimreport', 'pim report') # CIS 5.2.3.2: custom banned 
 $CisLockoutThreshold = 10 # CIS 5.2.3.8: failed sign-ins before lockout (10 or fewer).
 $CisLockoutDurationSeconds = 60 # CIS 5.2.3.9: lockout duration in seconds (60 or more).
 $RunAzure = -not [string]::IsNullOrWhiteSpace($SubscriptionId)
-$ScriptName, $ScriptVersion = 'Initialize-AuditTestTenant.ps1', '4.9'
+$ScriptName, $ScriptVersion = 'Initialize-AuditTestTenant.ps1', '4.13'
 $RequiredGraphScopes = @(
     'Group.ReadWrite.All', 'RoleManagement.ReadWrite.Directory',
     'PrivilegedEligibilitySchedule.ReadWrite.AzureADGroup', 'PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup',
@@ -239,6 +265,9 @@ $RequiredGraphScopes = @(
     'User.ReadWrite.All', 'Directory.Read.All', 'AuditLog.Read.All'
 )
 $CleanupMode = $Cleanup -or $RemoveObsolete
+if ($CisCaTargetAllUsers -and -not $ApplyCisBaseline) {
+    throw '-CisCaTargetAllUsers requires -ApplyCisBaseline.'
+}
 if ($WhatIfPreference -and -not $CleanupMode) {
     throw '-WhatIf works only with -Cleanup or -RemoveObsolete: populate calls Graph directly, so its changes would still be made.'
 }
@@ -246,7 +275,7 @@ if ($WhatIfPreference -and -not $CleanupMode) {
 if ($CleanupMode) { $RequiredGraphScopes += 'Policy.Read.ConditionalAccess', 'Policy.Read.All', 'EntitlementManagement.Read.All' }
 # CIS changes need write scopes. Cleanup needs them only when the state file holds CIS changes to revert.
 $CisChangeTypes = @('ConditionalAccessPolicy', 'NamedLocation', 'DirectorySetting', 'AuthenticationMethodConfiguration', 'AuthenticationMethodsPolicy')
-if (($ConfigureCis -and -not $CleanupMode) -or ($StartupState -and @($StartupState['changes'] | Where-Object { $_.type -in $CisChangeTypes }).Count)) {
+if (($ApplyCisBaseline -and -not $CleanupMode) -or ($StartupState -and @($StartupState['changes'] | Where-Object { $_.type -in $CisChangeTypes }).Count)) {
     $RequiredGraphScopes += 'Policy.ReadWrite.ConditionalAccess', 'Policy.ReadWrite.AuthenticationMethod', 'Directory.ReadWrite.All'
 }
 # Every group populate creates. -Cleanup deletes exactly these names and -DynamicGroupName; -RemoveObsolete deletes $ObsoleteGroupNames.
@@ -315,7 +344,7 @@ $ForeignIdentityLibs = @(@(if ($NativeMsal.Count -and -not @($NativeMsal | Where
             }
         }))
 if ($ForeignIdentityLibs.Count) {
-    throw "Another module has already loaded conflicting Microsoft sign-in libraries into this PowerShell session:`n  - $($ForeignIdentityLibs -join "`n  - ")`nConnect-MgGraph may fail, and .NET cannot unload them. Open a new PowerShell 7.6 session, or run: pwsh -NoProfile -File '.\Initialize-AuditTestTenant.ps1' ..."
+    throw "Another module has already loaded conflicting Microsoft sign-in libraries into this PowerShell session:`n  - $($ForeignIdentityLibs -join "`n  - ")`nConnect-MgGraph may fail, and .NET cannot unload them. Open a new PowerShell 7.6 session, or run: pwsh -NoProfile -File '.\development\Initialize-AuditTestTenant.ps1' ..."
 }
 $MissingModules = @($AzureModules | Where-Object { !(Get-Module -ListAvailable -Name $_) })
 $MissingGraphModules = @($GraphModules | Where-Object {
@@ -1211,6 +1240,19 @@ Write-Host "`nConnected tenancy: $($organization.displayName) ($domain; tenant $
 if ($StartupState -and $StartupState.tenantId -ne $tenantId) {
     throw "The state file belongs to tenant '$($StartupState.tenantId)', not the connected tenant '$tenantId'."
 }
+if (-not $CleanupMode) {
+    $userFilter = [uri]::EscapeDataString('accountEnabled eq true')
+    $userCountResponse = Invoke-MgGraphRequest -Method GET -Uri "https://graph.microsoft.com/v1.0/users?`$filter=$userFilter&`$count=true&`$top=1&`$select=id" -Headers @{ ConsistencyLevel = 'eventual' } -OutputType PSObject -ErrorAction Stop
+    $userCountProperty = $userCountResponse.PSObject.Properties['@odata.count']
+    if ($null -eq $userCountProperty) {
+        throw 'Microsoft Graph did not return the enabled-user count; refusing setup because the test-tenant size guard could not be verified.'
+    }
+    $enabledUserCount = [int]$userCountProperty.Value
+    Write-Host "Enabled tenant users: $enabledUserCount (setup limit: $TenantUserLimit)" -ForegroundColor DarkGray
+    if ($enabledUserCount -gt $TenantUserLimit -and -not $AllowLargeTenant) {
+        throw "The connected tenant has $enabledUserCount enabled users, above the $TenantUserLimit-user setup limit. Recheck that this is a dedicated test tenant, then pass -AllowLargeTenant to continue."
+    }
+}
 if ($WhatIfPreference) {
     Write-Host 'WhatIf is set; no tenant changes will be made.' -ForegroundColor DarkGray
     $confirmation = Read-Host 'Use only in a demo tenancy. Press Y to continue'
@@ -1221,8 +1263,8 @@ if ($confirmation -notmatch '^(?i)y$') {
     Write-Host 'Cancelled; no tenant changes were made.' -ForegroundColor Yellow
     return
 }
-if ($ConfigureCis -and -not $CleanupMode) {
-    if (-not $ExcludeUpn) { throw '-ExcludeUpn is required while ConfigureCis is true: that admin account is excluded from every CIS Conditional Access policy (CIS 5.3.x).' }
+if ($ApplyCisBaseline -and -not $CleanupMode) {
+    if (-not $ExcludeUpn) { throw '-ExcludeUpn is required with -ApplyCisBaseline: that admin account is excluded from every CIS Conditional Access policy (CIS 5.3.x).' }
     $script:CisExcludedUser = Get-UserByUpn $ExcludeUpn
     if (-not $script:CisExcludedUser) { throw "The -ExcludeUpn account '$ExcludeUpn' was not found in the connected tenant; refusing to make changes." }
 }
@@ -1812,7 +1854,7 @@ function Set-CisPasswordRuleSettings {
         Write-Status "CIS 5.2.3.2, 5.2.3.8, 5.2.3.9 password protection and lockout: failed: $(Get-GraphErrorText $_)"
     }
 }
-if ($ConfigureCis) {
+if ($ApplyCisBaseline) {
     $caScopeGroup = Get-OrCreateGroup $GroupNames.CisScope
     foreach ($u in @($testUsers)) { Write-Status "CIS scope member $($u.userPrincipalName): $(Add-GroupMember $caScopeGroup.Id $u.Id)" }
     $script:CisUsers = if ($CisCaTargetAllUsers) { @{ includeUsers = @('All') } } else { @{ includeGroups = @([string]$caScopeGroup.id) } }
@@ -1887,7 +1929,7 @@ $p2 = "$Prefix Pattern 2 - Entra Active PIM Members"
 $t0 = "$Prefix Tier0 Eligible PIM Members"
 # Deliberately not a real account: exercises ADMIN-BREAKGLASS-MISSING without touching real emergency-access accounts.
 $breakGlassTestUpn = "pimreporttestbreakglass@$domain"
-$reportCommand = "pwsh -File '.\Invoke-PrivilegedAccessAudit.ps1' -NamingPrefix '$Prefix' -BreakGlassUpn '$breakGlassTestUpn' -ServiceAccountPrefix 'svc'"
+$reportCommand = "pwsh -NoProfile -File '.\Invoke-PrivilegedAccessAudit.ps1' -NamingPrefix '$Prefix' -BreakGlassUpn '$breakGlassTestUpn' -ServiceAccountPrefix 'svc'"
 function New-Check {
     param(
         [string]$Id,
@@ -1977,6 +2019,10 @@ $checks = @(
         CheckId = 'GROUP-PRIVILEGED-OWNER'
         Object  = $t0
     } -Equals @{ Severity = 'High' } -Contains @{ Detail = @('not Tier 0:', $u3); Remediation = 'Remove group owners' }
+    New-Check 'finding-tier0-group-protected' "Findings: no GROUP-TIER0-NOT-PROTECTED for role-assignable '$t0'" 'Findings' @{
+        CheckId = 'GROUP-TIER0-NOT-PROTECTED'
+        Object  = $t0
+    } -Absent
     New-Check 'azure-group-columns' 'azure groups has the shared leading columns (Group ID, Membership type = Assigned)' 'azure groups' @{
         'Group name' = "$Prefix Azure Subscription Reader"
     } -Equals @{ 'Membership type' = 'Assigned' } -Contains @{ 'Group ID' = '-' }
@@ -2123,6 +2169,13 @@ $checks = @(
         CheckId = 'ADMIN-NO-MFA'
         Object  = $u1
     }
+    New-Check 'finding-admin-no-entra-p2' "Findings: ADMIN-NO-ENTRA-P2 for $u1 (no enabled P2 service plan)" 'Findings' @{
+        CheckId = 'ADMIN-NO-ENTRA-P2'
+        Object  = $u1
+    } -Equals @{ Severity = 'Medium' } -Contains @{
+        Detail     = 'Microsoft Entra ID P2 service plan'
+        References = 'MT.1012'
+    }
     New-Check 'finding-no-phishing-resistant-not-doubled' "Findings: no ADMIN-NO-PHISHING-RESISTANT for $u1, which already has ADMIN-NO-MFA" 'Findings' @{
         CheckId = 'ADMIN-NO-PHISHING-RESISTANT'
         Object  = $u1
@@ -2168,7 +2221,7 @@ Write-Host "`nExpected results: $($checks.Count) checks written to $ExpectedResu
 $checks | ForEach-Object {
     Write-Host "  - [$($_.id)] $($_.description)$(if ($_.optional) {' (optional)'})"
 }
-Write-Host "Next: $reportCommand  then  pwsh -File '.\Test-AuditReport.ps1'" -ForegroundColor Cyan
+Write-Host "Next: $reportCommand  then  pwsh -NoProfile -File '.\development\Test-AuditReport.ps1'" -ForegroundColor Cyan
 $stepGroups = @($script:stepMessages | Group-Object {
         $s = ($_ -split ': ', 2)[-1]
         if ($s -like 'failed*') { 'failed' } elseif ($s -like 'already*') { 'unchanged' } elseif ($s -like 'skipped*') { 'skipped' } else { 'changed' }

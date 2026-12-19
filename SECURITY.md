@@ -12,12 +12,12 @@ The audit output describes your tenant's privileged access and its weaknesses. T
 
 - `PrivilegedAccessAudit_*.xlsx` (the report workbook)
 - `ca-offline-export.json` (Conditional Access policies and the users, groups and applications they reference)
-- `test-tenant.state.json` and `audit-test.expected.json` (test-tenant identifiers)
+- `development/test-tenant.state.json` and `development/audit-test.expected.json` (test-tenant identifiers)
 
 Never attach these files, screenshots of them, or console output with tenant names, UPNs or object IDs to an issue or pull request. Redact them first, or reproduce the problem in a test tenant.
 
 ## Scope of the scripts
 
 - `Invoke-PrivilegedAccessAudit.ps1` is read-only. It requests only `*.Read*` Microsoft Graph permissions and Azure Reader access.
-- `Initialize-AuditTestTenant.ps1` **changes the tenant**, including tenant-wide authentication-method, password-protection and PIM policy settings. Run it only in a dedicated test tenant.
+- `development/Initialize-AuditTestTenant.ps1` **changes the tenant**, including tenant-wide settings when `-ApplyCisBaseline` is used. Run it only in a dedicated test tenant.
 - When the audit signs in as an app registration, anyone who holds the certificate's private key can read the directory as that app. Protect the key accordingly.

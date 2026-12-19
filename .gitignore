@@ -40,7 +40,7 @@ Desktop.ini
 # Local backups
 backups/
 
-# Audit output and test-tenant files (contain tenant data)
+# Audit output and development test files (contain tenant data)
 PrivilegedAccessAudit_*.xlsx
 ca-offline-export.json
 audit-test.expected.json
